@@ -1,11 +1,13 @@
 // api/noticias.js
 const express = require("express");
 const { Pool } = require("pg");
-app.use("/api/noticias", noticiasRouter)
+const jwt = require("jsonwebtoken");
 
 if (!process.env.DATABASE_URL) {
   throw new Error("Falta configurar DATABASE_URL.");
 }
+
+const JWT_SECRET = process.env.JWT_SECRET || "boardroom_secret_key_2026";
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL
@@ -13,14 +15,22 @@ const pool = new Pool({
 
 const router = express.Router();
 
-// El middleware de autenticación de la aplicación debe asignar req.user.
-// Ajusta la comprobación de rol si tu sistema usa otro nombre.
 router.use((req, res, next) => {
-  if (!req.user) {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ message: "Debes iniciar sesión." });
   }
 
-  if (req.user.role !== "admin") {
+  try {
+    req.user = jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
+  } catch (error) {
+    return res.status(401).json({ message: "Sesión expirada o inválida." });
+  }
+
+  const role = String(req.user.user_role || "").trim().toLowerCase();
+
+  if (!["admin", "superadmin"].includes(role)) {
     return res.status(403).json({ message: "Acceso denegado." });
   }
 

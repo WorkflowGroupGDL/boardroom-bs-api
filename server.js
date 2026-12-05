@@ -1036,6 +1036,9 @@ app.post('/api/webhooks/hubspot', (req, res) => {
 const menusRoutes = require('./src/routes/menus.routes');
 app.use('/api/menus', menusRoutes);
 
+const noticiasRoutes = require('./src/routes/noticias');
+app.use('/api/noticias', noticiasRoutes);
+
 // TERMINO DE LA API DE USUARIOS DE LA PAGINA WEB
 
 //-------------------------------------------------------------------------------------------------------
@@ -1172,6 +1175,9 @@ app.post('/api/newsletters', async (req, res) => {
 });
 
 // TERMINO DE LA API DE LOS NEWSLETTERS
+
+
+
 
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
