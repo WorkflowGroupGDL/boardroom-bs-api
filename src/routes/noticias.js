@@ -1,18 +1,9 @@
 // api/noticias.js
 const express = require("express");
-const { Pool } = require("pg");
 const jwt = require("jsonwebtoken");
 
-if (!process.env.DATABASE_URL) {
-  throw new Error("Falta configurar DATABASE_URL.");
-}
-
 const JWT_SECRET = process.env.JWT_SECRET || "boardroom_secret_key_2026";
-
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL
-});
-
+let pool;
 const router = express.Router();
 
 router.use((req, res, next) => {
@@ -333,4 +324,11 @@ router.delete("/:id", async (req, res) => {
   }
 });
 
-module.exports = router;
+module.exports = (databasePool) => {
+  if (!databasePool || typeof databasePool.query !== "function") {
+    throw new TypeError("Se requiere un pool de PostgreSQL para las noticias.");
+  }
+
+  pool = databasePool;
+  return router;
+};

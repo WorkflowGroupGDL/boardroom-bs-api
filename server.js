@@ -1036,7 +1036,7 @@ app.post('/api/webhooks/hubspot', (req, res) => {
 const menusRoutes = require('./src/routes/menus.routes');
 app.use('/api/menus', menusRoutes);
 
-const noticiasRoutes = require('./src/routes/noticias');
+const noticiasRoutes = require('./src/routes/noticias')(pool);
 app.use('/api/noticias', noticiasRoutes);
 
 // TERMINO DE LA API DE USUARIOS DE LA PAGINA WEB
