@@ -52,7 +52,8 @@
       { "titulo": "Panel Global", "url": "/superadmin/dashboard", "icono": "fa-tachometer-alt" },
       { "titulo": "Gestión de Roles y Usuarios", "url": "/superadmin/usuarios", "icono": "fa-user-shield" },
       { "titulo": "Sincronización HubSpot", "url": "/superadmin/hubspot", "icono": "fa-sync" },
-      { "titulo": "Configuración del Sistema", "url": "/superadmin/config", "icono": "fa-cog" }
+      { "titulo": "Configuración del Sistema", "url": "/superadmin/config", "icono": "fa-cog" },
+      { "titulo": "Noticias", "url": "/superadmin/noticias", "icono": "fa-newspaper" }
     ],
     "Docente": [
       { "titulo": "Mis Cursos Impartidos", "url": "/docente/cursos", "icono": "fa-chalkboard" },
