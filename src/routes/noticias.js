@@ -1,6 +1,7 @@
 // api/noticias.js
 const express = require("express");
 const { Pool } = require("pg");
+app.use("/api/noticias", noticiasRouter)
 
 if (!process.env.DATABASE_URL) {
   throw new Error("Falta configurar DATABASE_URL.");
