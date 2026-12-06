@@ -50,6 +50,81 @@ app.get('/api/health', (req, res) => {
     res.json({ status: 'ok', message: 'API de Boardroom Business School activa' });
 });
 
+// =======================================================
+// VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
+// =======================================================
+const EXPECTED_UTM_SOURCE = 'trantiaxbbs';
+
+app.get('/api/utm/validate', (req, res) => {
+  const rawSource = req.query.utm_source;
+  const authHeader = req.headers.authorization;
+
+  // 1. Si viene utm_source explícito en la query string, evaluamos estrictamente
+  if (typeof rawSource === 'string') {
+    const normalized = rawSource.trim().toLowerCase();
+
+    if (normalized === EXPECTED_UTM_SOURCE) {
+      const utmToken = jwt.sign(
+        {
+          utm_source: EXPECTED_UTM_SOURCE,
+          purpose: 'utm_session'
+        },
+        JWT_SECRET,
+        { expiresIn: '8h' }
+      );
+
+      return res.status(200).json({
+        valid: true,
+        utm_source: EXPECTED_UTM_SOURCE,
+        utmToken
+      });
+    }
+
+    // Cualquier valor distinto de "trantiaxbbs" invalida y olvida el origen
+    return res.status(200).json({
+      valid: false,
+      utm_source: null,
+      utmToken: null
+    });
+  }
+
+  // 2. Si no viene en la URL, verificamos si ya existe un token de sesión válido
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      if (
+        decoded &&
+        typeof decoded === 'object' &&
+        decoded.purpose === 'utm_session' &&
+        decoded.utm_source === EXPECTED_UTM_SOURCE
+      ) {
+        return res.status(200).json({
+          valid: true,
+          utm_source: EXPECTED_UTM_SOURCE,
+          utmToken: token
+        });
+      }
+    } catch {
+      // Token expirado o inválido: se trata como no válido
+    }
+  }
+
+  return res.status(200).json({
+    valid: false,
+    utm_source: null,
+    utmToken: null
+  });
+});
+
+app.post('/api/utm/clear', (req, res) => {
+  return res.status(200).json({
+    valid: false,
+    utm_source: null,
+    utmToken: null
+  });
+});
+
 // INICIO DE LA API DE USUARIOS DE LA PAGINA WEB
 
 // --- API REGISTRO ---
