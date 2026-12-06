@@ -1109,31 +1109,35 @@ app.post('/api/webhooks/hubspot', (req, res) => {
 });
 
 
-// --- MENUS Y ROUTES: Los Menus y Rutas del Dashboard ---
+const apiKeyAuth = require('./src/middleware/apiKey');
+
 const menusRoutes = require('./src/routes/menus.routes');
 app.use('/api/menus', menusRoutes);
 
 const noticiasRoutes = require('./src/routes/noticias')(pool);
 app.use('/api/noticias', noticiasRoutes);
 
+// --- RUTAS DE GESTIÓN ESCOLAR PROTEGIDAS CON X-API-KEY ---
 const academicoRoutes = require('./src/routes/academico.routes')(pool);
-app.use('/api/academico', academicoRoutes);
+app.use('/api/academico', apiKeyAuth, academicoRoutes);
 
 const alianzasRoutes = require('./src/routes/alianzas.routes')(pool);
-app.use('/api/alianzas', alianzasRoutes);
+app.use('/api/alianzas', apiKeyAuth, alianzasRoutes);
 
 const expedienteRoutes = require('./src/routes/expediente.routes')(pool);
-app.use('/api/expediente', expedienteRoutes);
+app.use('/api/expediente', apiKeyAuth, expedienteRoutes);
 
 const finanzasRoutes = require('./src/routes/finanzas.routes')(pool);
-app.use('/api/finanzas', finanzasRoutes);
+app.use('/api/finanzas', apiKeyAuth, finanzasRoutes);
 
 const hubspotRoutes = require('./src/routes/hubspot.routes')(pool);
-app.use('/api/hubspot', hubspotRoutes);
+app.use('/api/hubspot', apiKeyAuth, hubspotRoutes);
 
 const clasesRoutes = require('./src/routes/clases.routes')(pool);
-app.use('/api/clases', clasesRoutes);
+app.use('/api/clases', apiKeyAuth, clasesRoutes);
 
+const archivosRoutes = require('./src/routes/archivos.routes')(pool);
+app.use('/api/archivos', apiKeyAuth, archivosRoutes);
 
 // TERMINO DE LA API DE USUARIOS DE LA PAGINA WEB
 
