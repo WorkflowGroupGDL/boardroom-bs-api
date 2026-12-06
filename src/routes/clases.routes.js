@@ -1,6 +1,6 @@
 const express = require('express');
 
-module.exports = (pool) => {
+module.exports = function createClasesRouter(pool) {
   const router = express.Router();
 
   // Listar docentes activos
