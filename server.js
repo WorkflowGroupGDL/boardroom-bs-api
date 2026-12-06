@@ -13,11 +13,12 @@ const resend = new Resend(process.env.RESEND_API_KEY);
 
 const app = express();
 
-const DBUser = process.env.DBUser || 'boardroom_secret_key_2026';
-const DBHost = process.env.DBHost || 'boardroom_secret_key_2026';
-const DBB = process.env.DBB || 'boardroom_secret_key_2026';
-const DBPass = process.env.DBPass || 'boardroom_secret_key_2026';
-const DBPort = process.env.DBPort || 'boardroom_secret_key_2026';
+const DBUser = process.env.DBUser;
+const DBHost = process.env.DBHost;
+const DBB = process.env.DBB;
+const DBPass = process.env.DBPass;
+const DBPort = Number(process.env.DBPort) || 5432;
+const DB_SSL = process.env.DB_SSL === 'true';
 
 const pool = new Pool({
   user: DBUser,
@@ -25,6 +26,7 @@ const pool = new Pool({
   database: DBB,
   password: DBPass,
   port: DBPort,
+  ssl: DB_SSL ? { rejectUnauthorized: false } : false,
 });
 
 // Habilitar CORS para permitir peticiones desde la web estática
