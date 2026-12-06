@@ -1109,7 +1109,7 @@ app.post('/api/webhooks/hubspot', (req, res) => {
 });
 
 
-// --- MENUS: Los Menus del Dashboard ---
+// --- MENUS Y ROUTES: Los Menus y Rutas del Dashboard ---
 const menusRoutes = require('./src/routes/menus.routes');
 app.use('/api/menus', menusRoutes);
 
@@ -1130,6 +1130,9 @@ app.use('/api/finanzas', finanzasRoutes);
 
 const hubspotRoutes = require('./src/routes/hubspot.routes')(pool);
 app.use('/api/hubspot', hubspotRoutes);
+
+const clasesRoutes = require('./src/routes/clases.routes')(pool);
+app.use('/api/clases', clasesRoutes);
 
 
 // TERMINO DE LA API DE USUARIOS DE LA PAGINA WEB
