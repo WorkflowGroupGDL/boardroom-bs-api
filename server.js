@@ -1114,19 +1114,19 @@ app.use('/api/menus', menusRoutes);
 const noticiasRoutes = require('./src/routes/noticias')(pool);
 app.use('/api/noticias', noticiasRoutes);
 
-const academicoRoutes = require('./src/routes/academico')(pool);
+const academicoRoutes = require('./src/routes/academico.routes')(pool);
 app.use('/api/academico', academicoRoutes);
 
-const alianzasRoutes = require('./src/routes/alianzas')(pool);
+const alianzasRoutes = require('./src/routes/alianzas.routes')(pool);
 app.use('/api/alianzas', alianzasRoutes);
 
-const expedienteRoutes = require('./src/routes/expediente')(pool);
+const expedienteRoutes = require('./src/routes/expediente.routes')(pool);
 app.use('/api/expediente', expedienteRoutes);
 
-const finanzasRoutes = require('./src/routes/finanzas')(pool);
+const finanzasRoutes = require('./src/routes/finanzas.routes')(pool);
 app.use('/api/finanzas', finanzasRoutes);
 
-const hubspotRoutes = require('./src/routes/hubspot')(pool);
+const hubspotRoutes = require('./src/routes/hubspot.routes')(pool);
 app.use('/api/hubspot', hubspotRoutes);
 
 
