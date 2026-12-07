@@ -265,7 +265,7 @@ module.exports = (pool) => {
             'inscripciones_programa',
             inscripcionCreada.inscripcion_id,
             String(hsResult.dealId),
-            'salida',
+            'db_a_hubspot',
             'crear_inscripcion_deal',
             JSON.stringify(hsResult),
             'exitoso'
@@ -293,7 +293,7 @@ module.exports = (pool) => {
             'inscripciones_programa',
             inscripcionCreada.inscripcion_id,
             'sin_id',
-            'salida',
+            'db_a_hubspot',
             'crear_inscripcion_deal',
             JSON.stringify({ email: cleanEmail, plan_id, generacion }),
             'error',
