@@ -1,7 +1,6 @@
 const express = require('express');
 const router = express.Router();
 
-// --- FUNCIÓN AUXILIAR PARA ENVIAR A HUBSPOT ---
 async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, planId, generacion, inscripcionId }) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
@@ -87,8 +86,13 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
 }
 
 module.exports = (pool) => {
-  // --- RUTA PRINCIPAL ---
   router.post('/registro-alumno-db', async (req, res) => {
+    console.log('POST /api/registro-alumno-db recibido:', {
+      email: req.body?.email,
+      plan_id: req.body?.plan_id,
+      generacion: req.body?.generacion
+    });
+
     const {
       nombre,
       apellido_paterno,
@@ -113,7 +117,6 @@ module.exports = (pool) => {
     try {
       await client.query('BEGIN');
 
-      // 1. Persona
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email) = LOWER($1) LIMIT 1`,
         [email.trim()]
@@ -132,7 +135,6 @@ module.exports = (pool) => {
         personaId = personaNueva.rows[0].persona_id;
       }
 
-      // 2. Alumno
       const alumnoBuscado = await client.query(
         `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1 LIMIT 1`,
         [personaId]
@@ -165,7 +167,6 @@ module.exports = (pool) => {
         matricula = alumnoNuevo.rows[0].matricula;
       }
 
-      // 3. Inscripción al programa
       const inscripcionNueva = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion
