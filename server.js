@@ -1153,6 +1153,9 @@ app.use('/api/clases', apiKeyAuth, clasesRoutes);
 const archivosRoutes = require('./src/routes/archivos.routes')(pool);
 app.use('/api/archivos', apiKeyAuth, archivosRoutes);
 
+import registroAlumnoRoutes from './routes/registroAlumno.js';
+app.use('/api', registroAlumnoRoutes);
+
 // =======================================================
 // API DE NEWSLETTERS PARA BOARDROOM (POSTGRESQL)
 // =======================================================
