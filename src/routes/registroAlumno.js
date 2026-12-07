@@ -106,8 +106,12 @@ module.exports = (pool) => {
       puesto_actual
     } = req.body;
 
-    if (!email || !plan_id) {
-      return res.status(400).json({ ok: false, error: 'Faltan email o plan_id' });
+    const cicloIdNum = Number(ciclo_ingreso_id);
+    if (!email || !plan_id || !Number.isInteger(cicloIdNum) || cicloIdNum <= 0) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Faltan email, plan_id o ciclo_ingreso_id válido'
+      });
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -212,7 +216,7 @@ module.exports = (pool) => {
         [
           alumnoId,
           Number(plan_id),
-          ciclo_ingreso_id ? Number(ciclo_ingreso_id) : null,
+          cicloIdNum,
           generacion || null
         ]
       );
