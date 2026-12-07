@@ -306,44 +306,6 @@ app.get('/api/catalogos-registro', async (req, res) => {
   }
 });
 
-// ==========================================
-// VALIDACIÓN DENTRO DE: POST /api/registro-alumno-db
-// Coloca este bloque antes de tu INSERT en inscripciones_programa
-// ==========================================
-const planId = Number(req.body.plan_id);
-const cicloIngresoId = Number(req.body.ciclo_ingreso_id);
-
-if (
-  !Number.isInteger(planId) ||
-  planId <= 0 ||
-  !Number.isInteger(cicloIngresoId) ||
-  cicloIngresoId <= 0
-) {
-  return res.status(400).json({
-    ok: false,
-    error: 'Debes seleccionar un programa y un ciclo de ingreso válidos.'
-  });
-}
-
-const [planExiste, cicloExiste] = await Promise.all([
-  pool.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1', [planId]),
-  pool.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1', [cicloIngresoId])
-]);
-
-if (planExiste.rowCount === 0) {
-  return res.status(400).json({
-    ok: false,
-    error: `El plan_id ${planId} no existe en planes_estudio.`
-  });
-}
-
-if (cicloExiste.rowCount === 0) {
-  return res.status(400).json({
-    ok: false,
-    error: `El ciclo_ingreso_id ${cicloIngresoId} no existe en ciclos_escolares.`
-  });
-}
-
 // --- API RECUPERACIÓN DE CONTRASEÑA - PASO 1 ---
 app.post('/api/forgot-password', async (req, res) => {
   const { email } = req.body;
@@ -706,7 +668,6 @@ app.post('/api/change-password', async (req, res) => {
   }
 });
 
-// --- API LOGIN ---
 // --- API INICIO DE SESIÓN ---
 app.post('/api/login', async (req, res) => {
   const { email, password } = req.body;
