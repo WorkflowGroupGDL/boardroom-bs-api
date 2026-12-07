@@ -7,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const path = require('path');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
+const verifySession = require('./verifySession');
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -1002,47 +1003,11 @@ app.post('/api/tickets', async (req, res) => {
 });
 
 // --- CURSOS: Cursos inscritos ---
-app.get('/api/my-courses', async (req, res) => {
+app.get('/api/my-courses', verifySession, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
 
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal"');
-    return res.status(401).json({
-      success: false,
-      message: 'Token no provisto.',
-    });
-  }
-
-  const token = authHeader.slice(7).trim();
-  let decoded;
-
   try {
-    decoded = jwt.verify(token, JWT_SECRET);
-
-    if (
-      !decoded ||
-      typeof decoded !== 'object' ||
-      decoded.purpose ||
-      typeof decoded.exp !== 'number' ||
-      !/^\d+$/.test(String(decoded.id || ''))
-    ) {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal", error="invalid_token"');
-      return res.status(401).json({
-        success: false,
-        message: 'Sesión inválida.',
-      });
-    }
-  } catch {
-    res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal", error="invalid_token"');
-    return res.status(401).json({
-      success: false,
-      message: 'Sesión expirada o inválida.',
-    });
-  }
-
-  try {
-    const contactId = String(decoded.id);
+    const contactId = req.user.contactId;
     const courseIds = new Set();
     let after;
 
