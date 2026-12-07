@@ -263,6 +263,87 @@ app.post('/api/register', async (req, res) => {
   }
 });
 
+// ==========================================
+// ENDPOINT: GET /api/catalogos-registro
+// Devuelve planes de estudio y ciclos escolares desde PostgreSQL
+// ==========================================
+app.get('/api/catalogos-registro', async (req, res) => {
+  try {
+    const planesQuery = `
+      SELECT *
+      FROM public.planes_estudio
+      ORDER BY plan_id ASC
+    `;
+
+    const ciclosQuery = `
+      SELECT ciclo_id, codigo_ciclo, nombre_ciclo, fecha_inicio, fecha_fin
+      FROM public.ciclos_escolares
+      ORDER BY fecha_inicio ASC, ciclo_id ASC
+    `;
+
+    const [planesRes, ciclosRes] = await Promise.all([
+      pool.query(planesQuery),
+      pool.query(ciclosQuery)
+    ]);
+
+    const planes = planesRes.rows.map((p) => ({
+      plan_id: p.plan_id,
+      clave_plan: p.clave_plan || p.codigo_plan || p.clave || '',
+      nombre_plan: p.nombre_plan || p.nombre || p.titulo || `Plan #${p.plan_id}`
+    }));
+
+    return res.status(200).json({
+      ok: true,
+      planes,
+      ciclos: ciclosRes.rows
+    });
+  } catch (error) {
+    console.error('Error en GET /api/catalogos-registro:', error);
+    return res.status(500).json({
+      ok: false,
+      error: 'Error al obtener los catálogos de planes y ciclos escolares.'
+    });
+  }
+});
+
+// ==========================================
+// VALIDACIÓN DENTRO DE: POST /api/registro-alumno-db
+// Coloca este bloque antes de tu INSERT en inscripciones_programa
+// ==========================================
+const planId = Number(req.body.plan_id);
+const cicloIngresoId = Number(req.body.ciclo_ingreso_id);
+
+if (
+  !Number.isInteger(planId) ||
+  planId <= 0 ||
+  !Number.isInteger(cicloIngresoId) ||
+  cicloIngresoId <= 0
+) {
+  return res.status(400).json({
+    ok: false,
+    error: 'Debes seleccionar un programa y un ciclo de ingreso válidos.'
+  });
+}
+
+const [planExiste, cicloExiste] = await Promise.all([
+  pool.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1', [planId]),
+  pool.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1', [cicloIngresoId])
+]);
+
+if (planExiste.rowCount === 0) {
+  return res.status(400).json({
+    ok: false,
+    error: `El plan_id ${planId} no existe en planes_estudio.`
+  });
+}
+
+if (cicloExiste.rowCount === 0) {
+  return res.status(400).json({
+    ok: false,
+    error: `El ciclo_ingreso_id ${cicloIngresoId} no existe en ciclos_escolares.`
+  });
+}
+
 // --- API RECUPERACIÓN DE CONTRASEÑA - PASO 1 ---
 app.post('/api/forgot-password', async (req, res) => {
   const { email } = req.body;
