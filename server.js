@@ -462,7 +462,170 @@ app.post('/api/reset-password', async (req, res) => {
   }
 });
 
+// --- API CAMBIO DE CONTRASEÑA (USUARIO AUTENTICADO) ---
+app.post('/api/change-password', async (req, res) => {
+  const { currentPassword, newPassword, email } = req.body;
+
+  if (
+    typeof currentPassword !== 'string' ||
+    !currentPassword ||
+    typeof newPassword !== 'string' ||
+    !newPassword
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'La contraseña actual y la nueva contraseña son requeridas.',
+    });
+  }
+
+  if (newPassword.length < 8) {
+    return res.status(400).json({
+      success: false,
+      message: 'La nueva contraseña debe tener al menos 8 caracteres.',
+    });
+  }
+
+  if (currentPassword === newPassword) {
+    return res.status(400).json({
+      success: false,
+      message: 'La nueva contraseña debe ser diferente a la contraseña actual.',
+    });
+  }
+
+  try {
+    let contactId = null;
+    let cleanEmail = null;
+
+    // 1. Intentar obtener identidad desde el token de sesión (Bearer)
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const sessionToken = authHeader.slice(7).trim();
+      const decoded = jwt.verify(sessionToken, JWT_SECRET);
+
+      if (decoded && typeof decoded === 'object') {
+        if (typeof decoded.contactId === 'string' && decoded.contactId.trim()) {
+          contactId = decoded.contactId.trim();
+        }
+        if (typeof decoded.email === 'string' && decoded.email.trim()) {
+          cleanEmail = decoded.email.trim().toLowerCase();
+        }
+      }
+    }
+
+    // 2. Respaldo por correo si no hay token de sesión (recomendable exigir siempre token)
+    if (!contactId && typeof email === 'string' && email.trim()) {
+      cleanEmail = email.trim().toLowerCase();
+
+      const searchRequest = {
+        filterGroups: [
+          {
+            filters: [
+              {
+                propertyName: 'email',
+                operator: 'EQ',
+                value: cleanEmail,
+              },
+            ],
+          },
+        ],
+        properties: ['email', 'password_hash'],
+        limit: 1,
+      };
+
+      const searchApiResponse = await hubspotClient.apiRequest({
+        method: 'POST',
+        path: '/crm/objects/2026-03/contacts/search',
+        body: searchRequest,
+      });
+
+      const searchResponse = await searchApiResponse.json();
+      const contact = searchResponse.results?.[0];
+
+      if (!contact) {
+        return res.status(404).json({
+          success: false,
+          message: 'No se encontró una cuenta asociada.',
+        });
+      }
+
+      contactId = String(contact.id);
+    }
+
+    if (!contactId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Sesión no válida o correo no proporcionado.',
+      });
+    }
+
+    // 3. Obtener password_hash actual del contacto en HubSpot
+    const getContactResponse = await hubspotClient.apiRequest({
+      method: 'GET',
+      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(contactId)}?properties=password_hash,email`,
+    });
+
+    const contactData = await getContactResponse.json();
+    const storedHash = contactData.properties?.password_hash;
+
+    if (!storedHash || typeof storedHash !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'La cuenta no tiene una contraseña configurada.',
+      });
+    }
+
+    // 4. Verificar contraseña actual
+    const isCurrentValid = await bcrypt.compare(currentPassword, storedHash);
+    if (!isCurrentValid) {
+      return res.status(401).json({
+        success: false,
+        message: 'La contraseña actual es incorrecta.',
+      });
+    }
+
+    // 5. Hashear y guardar la nueva contraseña en HubSpot
+    const hashedNewPassword = await bcrypt.hash(newPassword, 10);
+
+    await hubspotClient.apiRequest({
+      method: 'PATCH',
+      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(contactId)}`,
+      body: {
+        properties: {
+          password_hash: hashedNewPassword,
+        },
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Tu contraseña ha sido actualizada con éxito.',
+    });
+  } catch (error) {
+    if (
+      error.name === 'TokenExpiredError' ||
+      error.name === 'JsonWebTokenError' ||
+      error.name === 'NotBeforeError'
+    ) {
+      res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomSession", error="invalid_token"');
+      return res.status(401).json({
+        success: false,
+        message: 'Tu sesión ha expirado o el token es inválido. Inicia sesión nuevamente.',
+      });
+    }
+
+    console.error('Error en change-password:', {
+      status: error.statusCode ?? error.code ?? 'UNKNOWN',
+    });
+
+    return res.status(500).json({
+      success: false,
+      message: 'Error interno al actualizar la contraseña en HubSpot.',
+    });
+  }
+});
+
 // --- API LOGIN ---
+// --- API INICIO DE SESIÓN ---
 app.post('/api/login', async (req, res) => {
   const { email, password } = req.body;
 
@@ -474,34 +637,14 @@ app.post('/api/login', async (req, res) => {
   ) {
     return res.status(400).json({
       success: false,
-      message: 'Email y contraseña requeridos.',
+      message: 'El correo electrónico y la contraseña son obligatorios.',
     });
   }
 
   try {
     const cleanEmail = email.trim().toLowerCase();
 
-    const loginProperties = [
-      'email',
-      'password_hash',
-      'firstname',
-      'lastname',
-      'phone',
-      'jobtitle',
-      'company',
-      'empresa',
-      'field_of_study',
-      'military_status',
-      'matricula_escolar',
-      'city',
-      'state',
-      'country',
-      'message',
-      'asunto',
-      'hs_linkedin_url',
-      'user_role',
-    ];
-
+    // 1. Buscar contacto en HubSpot por correo incluyendo password_hash
     const searchRequest = {
       filterGroups: [
         {
@@ -514,7 +657,7 @@ app.post('/api/login', async (req, res) => {
           ],
         },
       ],
-      properties: loginProperties,
+      properties: ['email', 'firstname', 'lastname', 'password_hash'],
       limit: 1,
     };
 
@@ -525,56 +668,48 @@ app.post('/api/login', async (req, res) => {
     });
 
     const searchResponse = await searchApiResponse.json();
-    const contact = searchResponse.results[0];
-    const savedPasswordHash = contact?.properties?.password_hash;
+    const contact = searchResponse.results?.[0];
 
-    if (!contact || !savedPasswordHash) {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal"');
+    const storedHash = contact?.properties?.password_hash;
+
+    // Mensaje genérico para no revelar si el correo existe o no
+    if (!contact || !storedHash || typeof storedHash !== 'string') {
       return res.status(401).json({
         success: false,
-        message: 'Credenciales incorrectas.',
+        message: 'Correo electrónico o contraseña incorrectos.',
       });
     }
 
-    const match = await bcrypt.compare(password, savedPasswordHash);
-    if (!match) {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal"');
+    // 2. Verificar contraseña con bcrypt
+    const isPasswordValid = await bcrypt.compare(password, storedHash);
+    if (!isPasswordValid) {
       return res.status(401).json({
         success: false,
-        message: 'Credenciales incorrectas.',
+        message: 'Correo electrónico o contraseña incorrectos.',
       });
     }
 
-    const userData = {
-      id: contact.id,
-      email: contact.properties.email,
-      firstname: contact.properties.firstname || '',
-      lastname: contact.properties.lastname || '',
-      phone: contact.properties.phone || '',
-      jobtitle: contact.properties.jobtitle || '',
-      company: contact.properties.company || '',
-      empresa: contact.properties.empresa || '',
-      field_of_study: contact.properties.field_of_study || '',
-      military_status: contact.properties.military_status || 'Activo',
-      matricula_escolar: contact.properties.matricula_escolar || '',
-      city: contact.properties.city || '',
-      state: contact.properties.state || '',
-      country: contact.properties.country || '',
-      message: contact.properties.message || '',
-      asunto: contact.properties.asunto || '',
-      hs_linkedin_url: contact.properties.hs_linkedin_url || '',
-      user_role: contact.properties.user_role || '',
-    };
-
-    const token = jwt.sign(userData, JWT_SECRET, {
-      expiresIn: '8h',
-    });
+    // 3. Generar JWT de sesión compatible con verifySession
+    const token = jwt.sign(
+      {
+        contactId: String(contact.id),
+        email: cleanEmail,
+        purpose: 'session',
+      },
+      JWT_SECRET,
+      { expiresIn: '24h' }
+    );
 
     return res.status(200).json({
       success: true,
-      message: `¡Bienvenido, ${userData.firstname || 'Ejecutivo'}!`,
+      message: 'Inicio de sesión exitoso.',
       token,
-      user: userData,
+      user: {
+        id: String(contact.id),
+        email: cleanEmail,
+        firstname: contact.properties?.firstname || '',
+        lastname: contact.properties?.lastname || '',
+      },
     });
   } catch (error) {
     console.error('Error en login:', {
@@ -583,7 +718,7 @@ app.post('/api/login', async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: 'Error en la verificación de credenciales.',
+      message: 'Error interno al iniciar sesión.',
     });
   }
 });
