@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 
+// --- FUNCIÓN AUXILIAR PARA ENVIAR A HUBSPOT ---
 async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, planId, generacion, inscripcionId }) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
@@ -87,18 +88,15 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
 
 module.exports = (pool) => {
   router.post('/registro-alumno-db', async (req, res) => {
-    console.log('POST /api/registro-alumno-db recibido:', {
-      email: req.body?.email,
-      plan_id: req.body?.plan_id,
-      generacion: req.body?.generacion
-    });
-
     const {
       nombre,
       apellido_paterno,
       apellido_materno,
       email,
       telefono,
+      ciudad,
+      estado,
+      pais,
       plan_id,
       ciclo_ingreso_id,
       generacion,
@@ -112,29 +110,66 @@ module.exports = (pool) => {
       return res.status(400).json({ ok: false, error: 'Faltan email o plan_id' });
     }
 
+    const cleanEmail = email.trim().toLowerCase();
     const client = await pool.connect();
 
     try {
       await client.query('BEGIN');
 
+      // 1. Persona
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = LOWER($1) LIMIT 1`,
-        [email.trim()]
+        [cleanEmail]
       );
 
       let personaId;
       if (personaBuscada.rows.length > 0) {
         personaId = personaBuscada.rows[0].persona_id;
+        await client.query(
+          `UPDATE public.personas
+           SET nombre = COALESCE(NULLIF($1, ''), nombre),
+               apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
+               apellido_materno = COALESCE(NULLIF($3, ''), apellido_materno),
+               telefono_movil = COALESCE(NULLIF($4, ''), telefono_movil),
+               pais_residencia = COALESCE(NULLIF($5, ''), pais_residencia),
+               estado_residencia = COALESCE(NULLIF($6, ''), estado_residencia),
+               ciudad_residencia = COALESCE(NULLIF($7, ''), ciudad_residencia),
+               updated_at = NOW()
+           WHERE persona_id = $8`,
+          [
+            nombre || '',
+            apellido_paterno || '',
+            apellido_materno || '',
+            telefono || '',
+            pais || '',
+            estado || '',
+            ciudad || '',
+            personaId
+          ]
+        );
       } else {
         const personaNueva = await client.query(
-          `INSERT INTO public.personas (nombre, apellido_paterno, apellido_materno, email_personal, telefono)
-           VALUES ($1, $2, $3, $4, $5)
+          `INSERT INTO public.personas (
+             nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
+             pais_residencia, estado_residencia, ciudad_residencia
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING persona_id`,
-          [nombre || '', apellido_paterno || '', apellido_materno || '', email.trim().toLowerCase(), telefono || null]
+          [
+            nombre || '',
+            apellido_paterno || '',
+            apellido_materno || '',
+            cleanEmail,
+            telefono || null,
+            pais || null,
+            estado || null,
+            ciudad || null
+          ]
         );
         personaId = personaNueva.rows[0].persona_id;
       }
 
+      // 2. Alumno
       const alumnoBuscado = await client.query(
         `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1 LIMIT 1`,
         [personaId]
@@ -167,13 +202,19 @@ module.exports = (pool) => {
         matricula = alumnoNuevo.rows[0].matricula;
       }
 
+      // 3. Inscripción al programa
       const inscripcionNueva = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion
          )
          VALUES ($1, $2, $3, $4, CURRENT_DATE)
          RETURNING *`,
-        [alumnoId, Number(plan_id), ciclo_ingreso_id ? Number(ciclo_ingreso_id) : null, generacion || null]
+        [
+          alumnoId,
+          Number(plan_id),
+          ciclo_ingreso_id ? Number(ciclo_ingreso_id) : null,
+          generacion || null
+        ]
       );
 
       await client.query('COMMIT');
@@ -183,7 +224,7 @@ module.exports = (pool) => {
 
       try {
         const hsResult = await enviarAHubSpot({
-          email,
+          email: cleanEmail,
           nombre,
           apellido: apellidoCompleto,
           telefono,
@@ -192,6 +233,15 @@ module.exports = (pool) => {
           generacion,
           inscripcionId: inscripcionCreada.inscripcion_id
         });
+
+        await pool.query(
+          `UPDATE public.personas
+           SET hubspot_contact_id = $1,
+               hubspot_last_synced_at = NOW(),
+               updated_at = NOW()
+           WHERE persona_id = $2`,
+          [String(hsResult.contactId), personaId]
+        );
 
         await pool.query(
           `UPDATE public.inscripciones_programa
@@ -241,7 +291,7 @@ module.exports = (pool) => {
             'sin_id',
             'salida',
             'crear_inscripcion_deal',
-            JSON.stringify({ email, plan_id, generacion }),
+            JSON.stringify({ email: cleanEmail, plan_id, generacion }),
             'error',
             hsError.message
           ]
