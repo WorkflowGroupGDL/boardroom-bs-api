@@ -118,7 +118,7 @@ module.exports = (pool) => {
       await client.query('BEGIN');
 
       const personaBuscada = await client.query(
-        `SELECT persona_id FROM public.personas WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+        `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = LOWER($1) LIMIT 1`,
         [email.trim()]
       );
 
@@ -127,7 +127,7 @@ module.exports = (pool) => {
         personaId = personaBuscada.rows[0].persona_id;
       } else {
         const personaNueva = await client.query(
-          `INSERT INTO public.personas (nombre, apellido_paterno, apellido_materno, email, telefono)
+          `INSERT INTO public.personas (nombre, apellido_paterno, apellido_materno, email_personal, telefono)
            VALUES ($1, $2, $3, $4, $5)
            RETURNING persona_id`,
           [nombre || '', apellido_paterno || '', apellido_materno || '', email.trim().toLowerCase(), telefono || null]
