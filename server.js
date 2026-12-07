@@ -737,6 +737,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
       'empresa',
       'field_of_study',
       'military_status',
+      'user_role',
     ].join(',');
 
     const getContactResponse = await hubspotClient.apiRequest({
@@ -760,6 +761,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
         empresa: props.empresa || props.company || '',
         field_of_study: props.field_of_study || '',
         military_status: props.military_status || '',
+        user_role: props.user_role || '',
       },
     });
   } catch (error) {
