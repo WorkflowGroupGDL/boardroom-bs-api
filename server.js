@@ -724,12 +724,23 @@ app.post('/api/login', async (req, res) => {
 });
 
 // --- API PERFIL (AUTENTICADO) ---
-// Ejemplo de /api/profile compatible con checkAuth() y renderAuthNavigation()
 app.get('/api/profile', verifySession, async (req, res) => {
   try {
+    const properties = [
+      'email',
+      'firstname',
+      'lastname',
+      'phone',
+      'matricula_escolar',
+      'jobtitle',
+      'empresa',
+      'field_of_study',
+      'military_status',
+    ].join(',');
+
     const getContactResponse = await hubspotClient.apiRequest({
       method: 'GET',
-      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(req.user.contactId)}?properties=email,firstname,lastname`,
+      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(req.user.contactId)}?properties=${encodeURIComponent(properties)}`,
     });
 
     const contactData = await getContactResponse.json();
@@ -739,12 +750,22 @@ app.get('/api/profile', verifySession, async (req, res) => {
       success: true,
       user: {
         id: String(contactData.id),
-        email: props.email || req.user.email,
+        email: props.email || req.user.email || '',
         firstname: props.firstname || '',
         lastname: props.lastname || '',
+        phone: props.phone || '',
+        matricula_escolar: props.matricula_escolar || '',
+        jobtitle: props.jobtitle || '',
+        empresa: props.empresa || props.company || '',
+        field_of_study: props.field_of_study || '',
+        military_status: props.military_status || '',
       },
     });
   } catch (error) {
+    console.error('Error en GET /api/profile:', {
+      status: error.statusCode ?? error.code ?? 'UNKNOWN',
+    });
+
     return res.status(500).json({
       success: false,
       message: 'No se pudo obtener el perfil del usuario.',
