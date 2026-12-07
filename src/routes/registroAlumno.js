@@ -1,7 +1,7 @@
-import { Router } from 'express';
+const express = require('express');
+const router = express.Router();
 import pool from '../config/db.js'; // Ajusta a tu conexión de PostgreSQL
 
-const router = Router();
 
 // --- AQUÍ PUEDE IR LA FUNCIÓN enviarAHubSpot (o importarla desde services/hubspotRegistro.js) ---
 async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, planId, generacion, inscripcionId }) {
@@ -267,4 +267,4 @@ router.post('/registro-alumno-db', async (req, res) => {
   }
 });
 
-export default router;
+module.exports = router;
