@@ -1153,7 +1153,7 @@ app.use('/api/clases', apiKeyAuth, clasesRoutes);
 const archivosRoutes = require('./src/routes/archivos.routes')(pool);
 app.use('/api/archivos', apiKeyAuth, archivosRoutes);
 
-import registroAlumnoRoutes from './routes/registroAlumno.js';
+const registroAlumnoRoutes = require('./src/routes/registroAlumno');
 app.use('/api', registroAlumnoRoutes);
 
 // =======================================================
