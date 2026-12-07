@@ -31,9 +31,25 @@ const verificarToken = (req, res, next) => {
 };
 
 // GET /api/menus/mi-menu
+// GET /api/menus/mi-menu en src/routes/menus.routes.js
 router.get('/mi-menu', verificarToken, async (req, res) => {
   try {
-    const rolUsuario = req.user.user_role || 'Cliente';
+    let rolUsuario = req.user.user_role;
+    const contactId = req.user.contactId || req.user.id;
+
+    // Si hay contactId y hubspotClient está disponible, consulta el rol actual en HubSpot
+    if (contactId && typeof hubspotClient !== 'undefined') {
+      const contactRes = await hubspotClient.apiRequest({
+        method: 'GET',
+        path: `/crm/objects/2026-03/contacts/${encodeURIComponent(String(contactId))}?properties=user_role`,
+      });
+      const contactData = await contactRes.json();
+      if (contactData.properties?.user_role) {
+        rolUsuario = contactData.properties.user_role;
+      }
+    }
+
+    rolUsuario = rolUsuario || 'Cliente';
 
     const rawData = await fs.readFile(MENUS_FILE, 'utf8');
     const catalogoMenus = JSON.parse(rawData);

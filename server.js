@@ -658,7 +658,7 @@ app.post('/api/login', async (req, res) => {
           ],
         },
       ],
-      properties: ['email', 'firstname', 'lastname', 'password_hash'],
+      properties: ['email', 'firstname', 'lastname', 'password_hash', 'user_role'],
       limit: 1,
     };
 
@@ -691,10 +691,14 @@ app.post('/api/login', async (req, res) => {
     }
 
     // 3. Generar JWT de sesión compatible con verifySession
+    const userRole = contact.properties?.user_role || 'Cliente';
+
     const token = jwt.sign(
       {
         contactId: String(contact.id),
+        id: String(contact.id),
         email: cleanEmail,
+        user_role: userRole,
         purpose: 'session',
       },
       JWT_SECRET,
