@@ -724,37 +724,30 @@ app.post('/api/login', async (req, res) => {
 });
 
 // --- API PERFIL (AUTENTICADO) ---
-app.get('/api/profile', (req, res) => {
-  const authHeader = req.headers.authorization;
-
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal"');
-    return res.status(401).json({
-      success: false,
-      message: 'Token no provisto.',
-    });
-  }
-
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal", error="invalid_request"');
-    return res.status(401).json({
-      success: false,
-      message: 'Token no provisto.',
-    });
-  }
-
+// Ejemplo de /api/profile compatible con checkAuth() y renderAuthNavigation()
+app.get('/api/profile', verifySession, async (req, res) => {
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const getContactResponse = await hubspotClient.apiRequest({
+      method: 'GET',
+      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(req.user.contactId)}?properties=email,firstname,lastname`,
+    });
+
+    const contactData = await getContactResponse.json();
+    const props = contactData.properties || {};
+
     return res.status(200).json({
       success: true,
-      user: decoded,
+      user: {
+        id: String(contactData.id),
+        email: props.email || req.user.email,
+        firstname: props.firstname || '',
+        lastname: props.lastname || '',
+      },
     });
-  } catch {
-    res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomPortal", error="invalid_token"');
-    return res.status(401).json({
+  } catch (error) {
+    return res.status(500).json({
       success: false,
-      message: 'Sesión expirada o inválida.',
+      message: 'No se pudo obtener el perfil del usuario.',
     });
   }
 });
