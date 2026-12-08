@@ -8,6 +8,9 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
     throw new Error('Falta HUBSPOT_ACCESS_TOKEN en las variables de entorno');
   }
 
+  const cleanEmail = email.trim().toLowerCase();
+
+  // 1. Crear o localizar contacto en HubSpot
   const contactRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts', {
     method: 'POST',
     headers: {
@@ -16,7 +19,7 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
     },
     body: JSON.stringify({
       properties: {
-        email: email.trim().toLowerCase(),
+        email: cleanEmail,
         firstname: nombre || '',
         lastname: apellido || '',
         phone: telefono || ''
@@ -24,11 +27,11 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
     })
   });
 
-  let contactId;
+  let contactId = null;
   const contactData = await contactRes.json();
 
   if (contactRes.ok) {
-    contactId = contactData.id;
+    contactId = String(contactData.id);
   } else if (contactRes.status === 409) {
     const searchRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts/search', {
       method: 'POST',
@@ -39,15 +42,27 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
       body: JSON.stringify({
         filterGroups: [
           {
-            filters: [{ propertyName: 'email', operator: 'EQ', value: email.trim().toLowerCase() }]
+            filters: [{ propertyName: 'email', operator: 'EQ', value: cleanEmail }]
           }
-        ]
+        ],
+        limit: 1
       })
     });
     const searchData = await searchRes.json();
-    contactId = searchData?.results?.[0]?.id || 'sin_contacto';
+    contactId = searchData?.results?.[0]?.id ? String(searchData.results[0].id) : null;
   } else {
-    throw new Error(`Error contacto HubSpot: ${JSON.stringify(contactData)}`);
+    throw new Error(`Error contacto HubSpot (${contactRes.status}): ${JSON.stringify(contactData)}`);
+  }
+
+  // 2. Crear deal en HubSpot
+  const dealProperties = {
+    dealname: `${nombre || cleanEmail} - Plan ${planId}${generacion ? ` (${generacion})` : ''}`
+  };
+  if (process.env.HUBSPOT_PIPELINE_ID) {
+    dealProperties.pipeline = process.env.HUBSPOT_PIPELINE_ID;
+  }
+  if (process.env.HUBSPOT_STAGE_INSCRITO) {
+    dealProperties.dealstage = process.env.HUBSPOT_STAGE_INSCRITO;
   }
 
   const dealRes = await fetch('https://api.hubapi.com/crm/v3/objects/deals', {
@@ -57,30 +72,38 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({
-      properties: {
-        dealname: `${nombre || email} - Plan ${planId}${generacion ? ` (${generacion})` : ''}`,
-        ...(process.env.HUBSPOT_PIPELINE_ID ? { pipeline: process.env.HUBSPOT_PIPELINE_ID } : {}),
-        ...(process.env.HUBSPOT_STAGE_INSCRITO ? { dealstage: process.env.HUBSPOT_STAGE_INSCRITO } : {})
-      },
-      associations: contactId !== 'sin_contacto'
-        ? [
-            {
-              to: { id: contactId },
-              types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 3 }]
-            }
-          ]
-        : []
+      properties: dealProperties
     })
   });
 
   const dealData = await dealRes.json();
   if (!dealRes.ok) {
-    throw new Error(`Error deal HubSpot: ${JSON.stringify(dealData)}`);
+    throw new Error(`Error deal HubSpot (${dealRes.status}): ${JSON.stringify(dealData)}`);
+  }
+
+  const dealId = String(dealData.id);
+
+  // 3. Asociar deal con contacto si existe
+  if (contactId) {
+    const assocRes = await fetch(
+      `https://api.hubapi.com/crm/v3/objects/deals/${encodeURIComponent(dealId)}/associations/contacts/${encodeURIComponent(contactId)}/3`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      }
+    );
+
+    if (!assocRes.ok) {
+      const assocErr = await assocRes.text();
+      console.warn('No se pudo asociar deal con contacto en HubSpot:', assocRes.status, assocErr);
+    }
   }
 
   return {
-    contactId,
-    dealId: dealData.id,
+    contactId: contactId || 'sin_contacto',
+    dealId,
     stage: dealData.properties?.dealstage || null,
     inscripcionId
   };
@@ -106,8 +129,16 @@ module.exports = (pool) => {
       puesto_actual
     } = req.body;
 
+    const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
-    if (!email || !plan_id || !Number.isInteger(cicloIdNum) || cicloIdNum <= 0) {
+
+    if (
+      !email ||
+      !Number.isInteger(planIdNum) ||
+      planIdNum <= 0 ||
+      !Number.isInteger(cicloIdNum) ||
+      cicloIdNum <= 0
+    ) {
       return res.status(400).json({
         ok: false,
         error: 'Faltan email, plan_id o ciclo_ingreso_id válido'
@@ -119,6 +150,22 @@ module.exports = (pool) => {
 
     try {
       await client.query('BEGIN');
+
+      // Validar que existan plan y ciclo en catálogo
+      const [planCheck, cicloCheck] = await Promise.all([
+        client.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1', [planIdNum]),
+        client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1', [cicloIdNum])
+      ]);
+
+      if (planCheck.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: `El plan_id ${planIdNum} no existe.` });
+      }
+
+      if (cicloCheck.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloIdNum} no existe.` });
+      }
 
       // 1. Persona
       const personaBuscada = await client.query(
@@ -206,16 +253,20 @@ module.exports = (pool) => {
         matricula = alumnoNuevo.rows[0].matricula;
       }
 
-      // 3. Inscripción al programa
+      // 3. Inscripción al programa (evita 500 por duplicado en alumno_id + plan_id)
       const inscripcionNueva = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion
          )
          VALUES ($1, $2, $3, $4, CURRENT_DATE)
+         ON CONFLICT (alumno_id, plan_id) DO UPDATE
+         SET ciclo_ingreso_id = EXCLUDED.ciclo_ingreso_id,
+             generacion = COALESCE(NULLIF(EXCLUDED.generacion, ''), public.inscripciones_programa.generacion),
+             fecha_inscripcion = CURRENT_DATE
          RETURNING *`,
         [
           alumnoId,
-          Number(plan_id),
+          planIdNum,
           cicloIdNum,
           generacion || null
         ]
@@ -233,7 +284,7 @@ module.exports = (pool) => {
           apellido: apellidoCompleto,
           telefono,
           matricula,
-          planId: plan_id,
+          planId: planIdNum,
           generacion,
           inscripcionId: inscripcionCreada.inscripcion_id
         });
@@ -284,6 +335,8 @@ module.exports = (pool) => {
           }
         });
       } catch (hsError) {
+        console.error('Error sincronizando con HubSpot:', hsError);
+
         await pool.query(
           `INSERT INTO public.hubspot_sync_logs (
              entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync, mensaje_error
@@ -295,7 +348,7 @@ module.exports = (pool) => {
             'sin_id',
             'db_a_hubspot',
             'crear_inscripcion_deal',
-            JSON.stringify({ email: cleanEmail, plan_id, generacion }),
+            JSON.stringify({ email: cleanEmail, plan_id: planIdNum, generacion }),
             'error',
             hsError.message
           ]
@@ -304,6 +357,7 @@ module.exports = (pool) => {
         return res.status(201).json({
           ok: true,
           warning: 'Guardado en PostgreSQL; pendiente sincronizar con HubSpot',
+          hubspot_error: hsError.message,
           persona_id: personaId,
           alumno_id: alumnoId,
           matricula,
