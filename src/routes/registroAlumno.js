@@ -1,4 +1,5 @@
 const express = require('express');
+const bcrypt = require('bcrypt');
 const router = express.Router();
 
 // --- FUNCIÓN AUXILIAR PARA ENVIAR A HUBSPOT ---
@@ -7,6 +8,7 @@ async function enviarAHubSpot({
   nombre,
   apellido,
   telefono,
+  passwordHash,
   matricula,
   planId,
   generacion,
@@ -24,10 +26,11 @@ async function enviarAHubSpot({
     email: cleanEmail,
     firstname: nombre || '',
     lastname: apellido || '',
-    phone: telefono || ''
+    phone: telefono || '',
+    ...(passwordHash ? { password_hash: passwordHash, military_status: 'Activo' } : {})
   };
 
-  // 1. Crear o actualizar contacto en HubSpot
+  // 1. Crear o localizar/actualizar contacto en HubSpot
   const contactRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts', {
     method: 'POST',
     headers: {
@@ -62,20 +65,28 @@ async function enviarAHubSpot({
     contactId = searchData?.results?.[0]?.id ? String(searchData.results[0].id) : null;
 
     if (contactId) {
-      await fetch(`https://api.hubapi.com/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ properties: contactProperties })
-      });
+      const updateRes = await fetch(
+        `https://api.hubapi.com/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ properties: contactProperties })
+        }
+      );
+
+      if (!updateRes.ok) {
+        const updateErr = await updateRes.text();
+        throw new Error(`Error actualizando contacto HubSpot (${updateRes.status}): ${updateErr}`);
+      }
     }
   } else {
     throw new Error(`Error contacto HubSpot (${contactRes.status}): ${JSON.stringify(contactData)}`);
   }
 
-  // 2. Solo crear deal si está explícitamente habilitado por variable de entorno
+  // 2. Crear deal solo si está habilitado explícitamente
   let dealId = 'omitido_sin_scope_deals';
   let stage = null;
 
@@ -140,6 +151,7 @@ module.exports = (pool) => {
       apellido_paterno,
       apellido_materno,
       email,
+      password,
       telefono,
       ciudad,
       estado,
@@ -170,6 +182,11 @@ module.exports = (pool) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const passwordHash =
+      typeof password === 'string' && password.length > 0
+        ? await bcrypt.hash(password, 10)
+        : null;
+
     const client = await pool.connect();
 
     try {
@@ -277,7 +294,7 @@ module.exports = (pool) => {
         matricula = alumnoNuevo.rows[0].matricula;
       }
 
-      // 3. Inscripción al programa (evita 500 por duplicado en alumno_id + plan_id)
+      // 3. Inscripción al programa
       const inscripcionNueva = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion
@@ -307,6 +324,7 @@ module.exports = (pool) => {
           nombre,
           apellido: apellidoCompleto,
           telefono,
+          passwordHash,
           matricula,
           planId: planIdNum,
           generacion,
@@ -322,14 +340,16 @@ module.exports = (pool) => {
           [String(hsResult.contactId), personaId]
         );
 
-        await pool.query(
-          `UPDATE public.inscripciones_programa
-           SET hubspot_deal_id = $1,
-               hubspot_pipeline_stage = $2,
-               updated_at = NOW()
-           WHERE inscripcion_id = $3`,
-          [String(hsResult.dealId), hsResult.stage, inscripcionCreada.inscripcion_id]
-        );
+        if (hsResult.dealId && hsResult.dealId !== 'omitido_sin_scope_deals') {
+          await pool.query(
+            `UPDATE public.inscripciones_programa
+             SET hubspot_deal_id = $1,
+                 hubspot_pipeline_stage = $2,
+                 updated_at = NOW()
+             WHERE inscripcion_id = $3`,
+            [String(hsResult.dealId), hsResult.stage, inscripcionCreada.inscripcion_id]
+          );
+        }
 
         await pool.query(
           `INSERT INTO public.hubspot_sync_logs (
@@ -339,10 +359,13 @@ module.exports = (pool) => {
           [
             'inscripciones_programa',
             inscripcionCreada.inscripcion_id,
-            String(hsResult.dealId),
+            String(hsResult.contactId || hsResult.dealId),
             'db_a_hubspot',
-            'crear_inscripcion_deal',
-            JSON.stringify(hsResult),
+            'crear_inscripcion_contacto',
+            JSON.stringify({
+              ...hsResult,
+              password_hash_enviado: Boolean(passwordHash)
+            }),
             'exitoso'
           ]
         );
@@ -354,6 +377,7 @@ module.exports = (pool) => {
           matricula,
           inscripcion: {
             ...inscripcionCreada,
+            hubspot_contact_id: hsResult.contactId,
             hubspot_deal_id: hsResult.dealId,
             hubspot_pipeline_stage: hsResult.stage
           }
@@ -371,7 +395,7 @@ module.exports = (pool) => {
             inscripcionCreada.inscripcion_id,
             'sin_id',
             'db_a_hubspot',
-            'crear_inscripcion_deal',
+            'crear_inscripcion_contacto',
             JSON.stringify({ email: cleanEmail, plan_id: planIdNum, generacion }),
             'error',
             hsError.message
