@@ -2,29 +2,39 @@ const express = require('express');
 const router = express.Router();
 
 // --- FUNCIÓN AUXILIAR PARA ENVIAR A HUBSPOT ---
-async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, planId, generacion, inscripcionId }) {
+async function enviarAHubSpot({
+  email,
+  nombre,
+  apellido,
+  telefono,
+  matricula,
+  planId,
+  generacion,
+  inscripcionId
+}) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
     throw new Error('Falta HUBSPOT_ACCESS_TOKEN en las variables de entorno');
   }
 
   const cleanEmail = email.trim().toLowerCase();
+  const crearDeals = process.env.HUBSPOT_CREAR_DEALS === 'true';
 
-  // 1. Crear o localizar contacto en HubSpot
+  const contactProperties = {
+    email: cleanEmail,
+    firstname: nombre || '',
+    lastname: apellido || '',
+    phone: telefono || ''
+  };
+
+  // 1. Crear o actualizar contacto en HubSpot
   const contactRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({
-      properties: {
-        email: cleanEmail,
-        firstname: nombre || '',
-        lastname: apellido || '',
-        phone: telefono || ''
-      }
-    })
+    body: JSON.stringify({ properties: contactProperties })
   });
 
   let contactId = null;
@@ -50,62 +60,76 @@ async function enviarAHubSpot({ email, nombre, apellido, telefono, matricula, pl
     });
     const searchData = await searchRes.json();
     contactId = searchData?.results?.[0]?.id ? String(searchData.results[0].id) : null;
+
+    if (contactId) {
+      await fetch(`https://api.hubapi.com/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ properties: contactProperties })
+      });
+    }
   } else {
     throw new Error(`Error contacto HubSpot (${contactRes.status}): ${JSON.stringify(contactData)}`);
   }
 
-  // 2. Crear deal en HubSpot
-  const dealProperties = {
-    dealname: `${nombre || cleanEmail} - Plan ${planId}${generacion ? ` (${generacion})` : ''}`
-  };
-  if (process.env.HUBSPOT_PIPELINE_ID) {
-    dealProperties.pipeline = process.env.HUBSPOT_PIPELINE_ID;
-  }
-  if (process.env.HUBSPOT_STAGE_INSCRITO) {
-    dealProperties.dealstage = process.env.HUBSPOT_STAGE_INSCRITO;
-  }
+  // 2. Solo crear deal si está explícitamente habilitado por variable de entorno
+  let dealId = 'omitido_sin_scope_deals';
+  let stage = null;
 
-  const dealRes = await fetch('https://api.hubapi.com/crm/v3/objects/deals', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      properties: dealProperties
-    })
-  });
+  if (crearDeals) {
+    const dealProperties = {
+      dealname: `${nombre || cleanEmail} - Plan ${planId}${generacion ? ` (${generacion})` : ''}`
+    };
+    if (process.env.HUBSPOT_PIPELINE_ID) {
+      dealProperties.pipeline = process.env.HUBSPOT_PIPELINE_ID;
+    }
+    if (process.env.HUBSPOT_STAGE_INSCRITO) {
+      dealProperties.dealstage = process.env.HUBSPOT_STAGE_INSCRITO;
+    }
 
-  const dealData = await dealRes.json();
-  if (!dealRes.ok) {
-    throw new Error(`Error deal HubSpot (${dealRes.status}): ${JSON.stringify(dealData)}`);
-  }
+    const dealRes = await fetch('https://api.hubapi.com/crm/v3/objects/deals', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ properties: dealProperties })
+    });
 
-  const dealId = String(dealData.id);
+    const dealData = await dealRes.json();
+    if (!dealRes.ok) {
+      throw new Error(`Error deal HubSpot (${dealRes.status}): ${JSON.stringify(dealData)}`);
+    }
 
-  // 3. Asociar deal con contacto si existe
-  if (contactId) {
-    const assocRes = await fetch(
-      `https://api.hubapi.com/crm/v3/objects/deals/${encodeURIComponent(dealId)}/associations/contacts/${encodeURIComponent(contactId)}/3`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`
+    dealId = String(dealData.id);
+    stage = dealData.properties?.dealstage || null;
+
+    if (contactId) {
+      const assocRes = await fetch(
+        `https://api.hubapi.com/crm/v3/objects/deals/${encodeURIComponent(dealId)}/associations/contacts/${encodeURIComponent(contactId)}/3`,
+        {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` }
         }
+      );
+      if (!assocRes.ok) {
+        const assocErr = await assocRes.text();
+        console.warn('No se pudo asociar deal con contacto en HubSpot:', assocRes.status, assocErr);
       }
-    );
-
-    if (!assocRes.ok) {
-      const assocErr = await assocRes.text();
-      console.warn('No se pudo asociar deal con contacto en HubSpot:', assocRes.status, assocErr);
     }
   }
 
   return {
     contactId: contactId || 'sin_contacto',
     dealId,
-    stage: dealData.properties?.dealstage || null,
-    inscripcionId
+    stage,
+    inscripcionId,
+    matricula,
+    planId,
+    generacion
   };
 }
 
