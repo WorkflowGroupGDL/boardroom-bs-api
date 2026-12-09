@@ -634,5 +634,197 @@ module.exports = function createAcademicoRouter(pool) {
     }
   });
 
+  // ==========================================================================
+  // 5. ALUMNOS E INSCRIPCIONES (BÚSQUEDA Y EDICIÓN)
+  // ==========================================================================
+
+  // GET /api/academico/alumnos?q=&estatus=
+  router.get('/alumnos', async (req, res) => {
+    const { q = '', estatus = '' } = req.query;
+    const condiciones = [];
+    const valores = [];
+
+    if (String(q).trim()) {
+      valores.push(`%${String(q).trim()}%`);
+      const idx = valores.length;
+      condiciones.push(`(
+        a.matricula ILIKE $${idx}
+        OR p.nombre ILIKE $${idx}
+        OR p.apellido_paterno ILIKE $${idx}
+        OR COALESCE(p.apellido_materno, '') ILIKE $${idx}
+        OR p.email_personal ILIKE $${idx}
+        OR COALESCE(a.empresa_actual, '') ILIKE $${idx}
+      )`);
+    }
+
+    if (String(estatus).trim()) {
+      valores.push(String(estatus).trim());
+      const idx = valores.length;
+      condiciones.push(`(a.estatus_general::text = $${idx} OR ip.estatus::text = $${idx})`);
+    }
+
+    const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT
+           a.alumno_id,
+           a.persona_id,
+           a.matricula,
+           a.estatus_general,
+           a.grado_academico_previo,
+           a.institucion_procedencia,
+           a.empresa_actual,
+           a.puesto_actual,
+           p.nombre,
+           p.apellido_paterno,
+           p.apellido_materno,
+           p.email_personal,
+           p.telefono_movil,
+           p.curp,
+           p.hubspot_contact_id,
+           ip.inscripcion_id,
+           ip.plan_id,
+           ip.ciclo_ingreso_id,
+           ip.generacion,
+           ip.estatus AS estatus_inscripcion,
+           ip.fecha_inscripcion,
+           pe.nombre_plan,
+           pe.clave_plan,
+           ce.nombre_ciclo,
+           ce.codigo_ciclo
+         FROM public.alumnos a
+         JOIN public.personas p ON p.persona_id = a.persona_id
+         LEFT JOIN LATERAL (
+           SELECT *
+           FROM public.inscripciones_programa ip2
+           WHERE ip2.alumno_id = a.alumno_id
+           ORDER BY ip2.created_at DESC NULLS LAST, ip2.inscripcion_id DESC
+           LIMIT 1
+         ) ip ON TRUE
+         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+         LEFT JOIN public.ciclos_escolares ce ON ce.ciclo_id = ip.ciclo_ingreso_id
+         ${whereClause}
+         ORDER BY a.created_at DESC NULLS LAST, a.matricula DESC
+         LIMIT 100`,
+        valores
+      );
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // PATCH /api/academico/alumnos/:alumnoId
+  router.patch('/alumnos/:alumnoId', async (req, res) => {
+    const { alumnoId } = req.params;
+    const {
+      nombre,
+      apellido_paterno,
+      apellido_materno,
+      telefono_movil,
+      curp,
+      matricula,
+      estatus_general,
+      grado_academico_previo,
+      institucion_procedencia,
+      empresa_actual,
+      puesto_actual
+    } = req.body;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const alumnoRes = await client.query(
+        `UPDATE public.alumnos
+         SET matricula = COALESCE(NULLIF($1, ''), matricula),
+             estatus_general = COALESCE(NULLIF($2, ''), estatus_general),
+             grado_academico_previo = COALESCE($3, grado_academico_previo),
+             institucion_procedencia = COALESCE($4, institucion_procedencia),
+             empresa_actual = COALESCE($5, empresa_actual),
+             puesto_actual = COALESCE($6, puesto_actual),
+             updated_at = NOW()
+         WHERE alumno_id = $7::uuid
+         RETURNING *`,
+        [
+          matricula != null ? String(matricula).trim() : null,
+          estatus_general || null,
+          grado_academico_previo ?? null,
+          institucion_procedencia ?? null,
+          empresa_actual ?? null,
+          puesto_actual ?? null,
+          alumnoId
+        ]
+      );
+
+      if (!alumnoRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Alumno no encontrado' });
+      }
+
+      const personaId = alumnoRes.rows[0].persona_id;
+      await client.query(
+        `UPDATE public.personas
+         SET nombre = COALESCE(NULLIF($1, ''), nombre),
+             apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
+             apellido_materno = COALESCE($3, apellido_materno),
+             telefono_movil = COALESCE($4, telefono_movil),
+             curp = COALESCE($5, curp),
+             updated_at = NOW()
+         WHERE persona_id = $6::uuid`,
+        [
+          nombre != null ? String(nombre).trim() : null,
+          apellido_paterno != null ? String(apellido_paterno).trim() : null,
+          apellido_materno ?? null,
+          telefono_movil ?? null,
+          curp ?? null,
+          personaId
+        ]
+      );
+
+      await client.query('COMMIT');
+      return res.json({ ok: true, data: alumnoRes.rows[0] });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // PATCH /api/academico/inscripciones/:inscripcionId
+  router.patch('/inscripciones/:inscripcionId', async (req, res) => {
+    const { inscripcionId } = req.params;
+    const { plan_id, ciclo_ingreso_id, generacion, estatus } = req.body;
+
+    try {
+      const { rows } = await pool.query(
+        `UPDATE public.inscripciones_programa
+         SET plan_id = COALESCE($1::int, plan_id),
+             ciclo_ingreso_id = COALESCE($2::int, ciclo_ingreso_id),
+             generacion = COALESCE($3, generacion),
+             estatus = COALESCE(NULLIF($4, ''), estatus),
+             updated_at = NOW()
+         WHERE inscripcion_id = $5::uuid
+         RETURNING *`,
+        [
+          plan_id !== undefined && plan_id !== '' ? Number(plan_id) : null,
+          ciclo_ingreso_id !== undefined && ciclo_ingreso_id !== '' ? Number(ciclo_ingreso_id) : null,
+          generacion ?? null,
+          estatus || null,
+          inscripcionId
+        ]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
+      }
+      return res.json({ ok: true, data: rows[0] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   return router;
 };
