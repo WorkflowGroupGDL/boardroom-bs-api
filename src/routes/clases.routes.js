@@ -344,9 +344,77 @@ module.exports = function createClasesRouter(pool) {
   // 3. INSCRIPCIÓN A GRUPO Y KÁRDEX / CALIFICACIONES
   // ==========================================================================
 
+  // GET /api/clases/validar-inscripcion?grupo_id=&inscripcion_id=
+  router.get('/validar-inscripcion', async (req, res) => {
+    const { grupo_id = '', inscripcion_id = '' } = req.query;
+    if (!String(grupo_id).trim() || !String(inscripcion_id).trim()) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Se requieren grupo_id e inscripcion_id'
+      });
+    }
+
+    try {
+      const grupoRes = await pool.query(
+        `SELECT gc.grupo_id, gc.clave_grupo, gc.materia_id, gc.cupo_maximo,
+                m.nombre_materia, m.materia_seriacion_id,
+                ms.clave_materia_sep AS clave_seriacion,
+                ms.nombre_materia AS nombre_seriacion,
+                (SELECT COUNT(*)::int FROM public.inscripciones_grupo ig
+                 WHERE ig.grupo_id = gc.grupo_id AND ig.estatus <> 'baja') AS total_inscritos
+         FROM public.grupos_clase gc
+         JOIN public.materias m ON m.materia_id = gc.materia_id
+         LEFT JOIN public.materias ms ON ms.materia_id = m.materia_seriacion_id
+         WHERE gc.grupo_id = $1::uuid`,
+        [grupo_id]
+      );
+
+      if (!grupoRes.rows.length) {
+        return res.status(404).json({ ok: false, error: 'Grupo no encontrado' });
+      }
+
+      const g = grupoRes.rows[0];
+      const cupoDisponible = g.total_inscritos < Number(g.cupo_maximo);
+
+      let seriacionCumplida = true;
+      if (g.materia_seriacion_id) {
+        const serRes = await pool.query(
+          `SELECT 1 FROM public.calificaciones_kardex
+           WHERE inscripcion_id = $1::uuid
+             AND materia_id = $2::int
+             AND (estado_academico = 'aprobado' OR es_aprobatoria = TRUE)
+           LIMIT 1`,
+          [inscripcion_id, g.materia_seriacion_id]
+        );
+        seriacionCumplida = serRes.rows.length > 0;
+      }
+
+      res.json({
+        ok: true,
+        data: {
+          puede_inscribir: cupoDisponible && seriacionCumplida,
+          cupo_disponible: cupoDisponible,
+          total_inscritos: g.total_inscritos,
+          cupo_maximo: Number(g.cupo_maximo),
+          seriacion_cumplida: seriacionCumplida,
+          materia_seriacion_id: g.materia_seriacion_id,
+          clave_seriacion: g.clave_seriacion,
+          nombre_seriacion: g.nombre_seriacion
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   // POST /api/clases/inscripciones-grupo
   router.post('/inscripciones-grupo', async (req, res) => {
-    const { grupo_id, inscripcion_id, tipo_cursamiento = 'ordinario' } = req.body;
+    const {
+      grupo_id,
+      inscripcion_id,
+      tipo_cursamiento = 'ordinario',
+      forzar_excepcion = false
+    } = req.body;
 
     if (!grupo_id || !inscripcion_id) {
       return res.status(400).json({
@@ -359,25 +427,108 @@ module.exports = function createClasesRouter(pool) {
     try {
       await client.query('BEGIN');
 
+      // 1. Obtener datos del grupo y de la materia (incluyendo seriación)
       const grupoRes = await client.query(
-        `SELECT grupo_id, materia_id, ciclo_id, cupo_maximo
-         FROM public.grupos_clase WHERE grupo_id = $1::uuid`,
+        `SELECT gc.grupo_id, gc.clave_grupo, gc.materia_id, gc.ciclo_id,
+                gc.cupo_maximo, gc.estatus AS estatus_grupo,
+                m.clave_materia_sep, m.nombre_materia, m.materia_seriacion_id,
+                ms.clave_materia_sep AS clave_seriacion,
+                ms.nombre_materia AS nombre_seriacion
+         FROM public.grupos_clase gc
+         JOIN public.materias m ON m.materia_id = gc.materia_id
+         LEFT JOIN public.materias ms ON ms.materia_id = m.materia_seriacion_id
+         WHERE gc.grupo_id = $1::uuid`,
         [grupo_id]
       );
+
       if (!grupoRes.rows.length) {
         await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Grupo no encontrado' });
       }
 
+      const grupo = grupoRes.rows[0];
+
+      // 2. Verificar inscripción de programa
       const inscRes = await client.query(
-        `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
+        `SELECT inscripcion_id, estatus
+         FROM public.inscripciones_programa
+         WHERE inscripcion_id = $1::uuid`,
         [inscripcion_id]
       );
+
       if (!inscRes.rows.length) {
         await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción de programa no encontrada' });
+        return res.status(404).json({
+          ok: false,
+          error: 'Inscripción de programa no encontrada'
+        });
       }
 
+      // 3. Revisar si el alumno ya está registrado en este grupo
+      const existenteRes = await client.query(
+        `SELECT inscripcion_grupo_id, estatus
+         FROM public.inscripciones_grupo
+         WHERE grupo_id = $1::uuid AND inscripcion_id = $2::uuid`,
+        [grupo_id, inscripcion_id]
+      );
+
+      const yaInscritoActivo =
+        existenteRes.rows.length > 0 && existenteRes.rows[0].estatus !== 'baja';
+
+      // 4. Validación de cupo máximo
+      const cupoRes = await client.query(
+        `SELECT COUNT(*)::int AS total_inscritos
+         FROM public.inscripciones_grupo
+         WHERE grupo_id = $1::uuid AND estatus <> 'baja'`,
+        [grupo_id]
+      );
+      const totalInscritos = cupoRes.rows[0]?.total_inscritos ?? 0;
+
+      if (!yaInscritoActivo && totalInscritos >= Number(grupo.cupo_maximo) && !forzar_excepcion) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          ok: false,
+          codigo_validacion: 'CUPO_COMPLETO',
+          error: `El grupo ${grupo.clave_grupo} alcanzó su cupo máximo (${totalInscritos}/${grupo.cupo_maximo}).`,
+          detalle: {
+            total_inscritos: totalInscritos,
+            cupo_maximo: Number(grupo.cupo_maximo)
+          }
+        });
+      }
+
+      // 5. Validación de seriación de materia
+      if (grupo.materia_seriacion_id && !forzar_excepcion) {
+        const seriadaRes = await client.query(
+          `SELECT kardex_id, calificacion_final, estado_academico, es_aprobatoria
+           FROM public.calificaciones_kardex
+           WHERE inscripcion_id = $1::uuid
+             AND materia_id = $2::int
+             AND (estado_academico = 'aprobado' OR es_aprobatoria = TRUE)
+           LIMIT 1`,
+          [inscripcion_id, grupo.materia_seriacion_id]
+        );
+
+        if (!seriadaRes.rows.length) {
+          await client.query('ROLLBACK');
+          const reqLabel = grupo.clave_seriacion
+            ? `${grupo.clave_seriacion} — ${grupo.nombre_seriacion}`
+            : `ID ${grupo.materia_seriacion_id}`;
+          return res.status(409).json({
+            ok: false,
+            codigo_validacion: 'SERIACION_PENDIENTE',
+            error: `No cumple seriación para ${grupo.nombre_materia}. Requiere aprobar previamente: ${reqLabel}.`,
+            detalle: {
+              materia_id: grupo.materia_id,
+              materia_seriacion_id: grupo.materia_seriacion_id,
+              clave_seriacion: grupo.clave_seriacion,
+              nombre_seriacion: grupo.nombre_seriacion
+            }
+          });
+        }
+      }
+
+      // 6. Registrar o reactivar inscripción al grupo
       const igRes = await client.query(
         `INSERT INTO public.inscripciones_grupo (grupo_id, inscripcion_id, tipo_cursamiento, estatus)
          VALUES ($1::uuid, $2::uuid, $3, 'inscrito')
@@ -390,18 +541,22 @@ module.exports = function createClasesRouter(pool) {
       );
 
       const igRow = igRes.rows[0];
-      const { materia_id, ciclo_id } = grupoRes.rows[0];
 
+      // 7. Crear registro inicial en kárdex si no existe
       await client.query(
         `INSERT INTO public.calificaciones_kardex
            (inscripcion_grupo_id, inscripcion_id, materia_id, ciclo_id, estado_academico, es_aprobatoria)
          VALUES ($1::uuid, $2::uuid, $3::int, $4::int, 'cursando', FALSE)
          ON CONFLICT (inscripcion_grupo_id) DO NOTHING`,
-        [igRow.inscripcion_grupo_id, inscripcion_id, materia_id, ciclo_id]
+        [igRow.inscripcion_grupo_id, inscripcion_id, grupo.materia_id, grupo.ciclo_id]
       );
 
       await client.query('COMMIT');
-      res.status(201).json({ ok: true, data: igRow });
+      res.status(201).json({
+        ok: true,
+        excepcion_aplicada: Boolean(forzar_excepcion),
+        data: igRow
+      });
     } catch (err) {
       await client.query('ROLLBACK');
       res.status(500).json({ ok: false, error: err.message });
@@ -535,6 +690,12 @@ module.exports = function createClasesRouter(pool) {
       res.status(500).json({ ok: false, error: err.message });
     }
   });
+
+  // ==========================================================================
+  // 3. INSCRIPCIÓN A GRUPO (CON VALIDACIÓN DE CUPO Y SERIACIÓN) Y KÁRDEX
+  // ==========================================================================
+
+
 
   return router;
 };

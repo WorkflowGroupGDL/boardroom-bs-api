@@ -1198,6 +1198,24 @@ app.use('/api/archivos', apiKeyAuth, archivosRoutes);
 const evaluacionRoutes = require('./src/routes/evaluacion.routes')(pool);
 app.use('/api/evaluacion', apiKeyAuth, evaluacionRoutes);
 
+const cierreRoutes = require('./src/routes/cierre.routes')(pool);
+app.use('/api/cierre', apiKeyAuth, cierreRoutes);
+
+const constanciasRoutes = require('./src/routes/constancias.routes')(pool);
+app.use('/api/constancias', apiKeyAuth, constanciasRoutes);
+
+const personasRoutes = require('./src/routes/personas.routes')(pool);
+app.use('/api/personas', apiKeyAuth, personasRoutes);
+
+const operacionCeRoutes = require('./src/routes/operacion_ce.routes')(pool);
+app.use('/api/operacion-ce', apiKeyAuth, operacionCeRoutes);
+
+const usuariosCeRoutes = require('./src/routes/usuarios.routes')(pool);
+app.use('/api/usuarios', apiKeyAuth, usuariosRoutes);
+
+const avisosRoutes = require('./src/routes/avisos.routes')(pool);
+app.use('/api/avisos', apiKeyAuth, avisosRoutes);
+
 const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
 app.use('/api', registroAlumnoRoutes);
 

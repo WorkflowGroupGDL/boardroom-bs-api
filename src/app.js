@@ -14,6 +14,13 @@ const registroAlumnoRoutes = require('./routes/registroAlumno.routes');
 const alianzasWebhookRoutes = require('./services/alianzasWebhooks.routes');
 const hubspotRegistroRoutes = require('./routes/hubspotregistro.routes');
 const evaluacionRoutes = require('./routes/evaluacion.routes');
+const cierreRoutes = require('./routes/cierre.routes');
+const constanciasRoutes = require('./routes/constancias.routes');
+const personasRoutes = require('./routes/personas.routes');
+const operacion_ceRoutes = require('./routes/operacion_ce.routes');
+const usuariosRoutes = require('./routes/usuarios.routes');
+const titulacionRoutes = require('./routes/titulacion.routes');
+const avisosRoutes = require('./routes/avisos.routes');
 
 const app = express();
 const PORT = process.env.PORT || 4001;
@@ -40,6 +47,13 @@ app.use('/api/registro-alumno', registroAlumnoRoutes);
 app.use('/api/alianzas/webhooks', alianzasWebhookRoutes);
 app.use('/api/hubspot/registro', hubspotRegistroRoutes);
 app.use('/api/evaluacion', evaluacionRoutes);
+app.use('/api/cierre', cierreRoutes);
+app.use('/api/constancias', constanciasRoutes);
+app.use('/api/personas', personasRoutes);
+app.use('/api/operacion-ce', operacion_ceRoutes);
+app.use('/api/usuarios', usuariosRoutes);
+app.use('/api/titulacion', titulacionRoutes);
+app.use('/api/avisos', avisosRoutes);
 app.listen(PORT, () => {
   console.log(`API independiente de Escuela de Negocios corriendo en http://localhost:${PORT}`);
 });
