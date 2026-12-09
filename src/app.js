@@ -8,6 +8,11 @@ const academicoRoutes = require('./routes/academico.routes');
 const expedienteRoutes = require('./routes/expediente.routes');
 const finanzasRoutes = require('./routes/finanzas.routes');
 const alianzasRoutes = require('./routes/alianzas.routes');
+const archivosRoutes = require('./routes/archivos.routes');
+const clasesRoutes = require('./routes/clases.routes');
+const registroAlumnoRoutes = require('./routes/registroAlumno.routes');
+const alianzasWebhookRoutes = require('./services/alianzasWebhooks.routes');
+const hubspotRegistroRoutes = require('./routes/hubspotregistro.routes');
 
 const app = express();
 const PORT = process.env.PORT || 4001;
@@ -28,7 +33,11 @@ app.use('/api/academico', academicoRoutes);
 app.use('/api/expediente', expedienteRoutes);
 app.use('/api/finanzas', finanzasRoutes);
 app.use('/api/alianzas', alianzasRoutes);
-
+app.use('/api/archivos', archivosRoutes);
+app.use('/api/clases', clasesRoutes);
+app.use('/api/registro-alumno', registroAlumnoRoutes);
+app.use('/api/alianzas/webhooks', alianzasWebhookRoutes);
+app.use('/api/hubspot/registro', hubspotRegistroRoutes);
 app.listen(PORT, () => {
   console.log(`API independiente de Escuela de Negocios corriendo en http://localhost:${PORT}`);
 });
