@@ -1,0 +1,796 @@
+const express = require('express');
+
+const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
+const ESTATUS_INSCRIPCION_VALIDOS = [
+  'inscrito',
+  'cursando',
+  'aprobado',
+  'reprobado',
+  'baja',
+  'constancia_emitida'
+];
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function normalizarTipo(tipo) {
+  if (typeof tipo !== 'string') return null;
+  const limpio = tipo.trim().toLowerCase();
+  if (limpio === 'curso') return 'Curso';
+  if (limpio === 'diplomado') return 'Diplomado';
+  if (limpio === 'mini curso' || limpio === 'minicurso' || limpio === 'mini_curso') {
+    return 'Mini Curso';
+  }
+  return null;
+}
+
+function generarSlug(texto) {
+  return String(texto || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function normalizarBooleano(val, fallback = null) {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val === 1;
+  const s = String(val).trim().toLowerCase();
+  if (['true', '1', 'si', 'sí', 'activo'].includes(s)) return true;
+  if (['false', '0', 'no', 'inactivo'].includes(s)) return false;
+  return fallback;
+}
+
+function normalizarTemario(temario) {
+  if (temario === undefined || temario === null || temario === '') return null;
+  if (Array.isArray(temario)) return temario;
+  if (typeof temario === 'string') {
+    try {
+      const parsed = JSON.parse(temario);
+      return Array.isArray(parsed) ? parsed : [temario];
+    } catch {
+      return temario
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+    }
+  }
+  return null;
+}
+
+function generarFolio(prefijo = 'CD') {
+  const fecha = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `${prefijo}-${fecha}-${rand}`;
+}
+
+module.exports = function createCursosDiplomadosRouter(pool) {
+  const router = express.Router();
+
+  // =========================================================================
+  // 1. CATÁLOGO DE CURSOS, DIPLOMADOS Y MINI CURSOS
+  // =========================================================================
+
+  async function listarCursos(req, res) {
+    const { tipo = '', q = '', activo = '' } = req.query || {};
+    const condiciones = [];
+    const valores = [];
+
+    if (String(tipo).trim()) {
+      const tipoNorm = normalizarTipo(String(tipo));
+      if (!tipoNorm) {
+        return res.status(400).json({
+          ok: false,
+          error: `Tipo inválido. Opciones permitidas: ${TIPOS_VALIDOS.join(', ')}`
+        });
+      }
+      valores.push(tipoNorm);
+      condiciones.push(`c.tipo = $${valores.length}`);
+    }
+
+    const activoBool = normalizarBooleano(activo, null);
+    if (activoBool !== null) {
+      valores.push(activoBool);
+      condiciones.push(`c.activo = $${valores.length}::boolean`);
+    }
+
+    if (String(q).trim()) {
+      valores.push(`%${String(q).trim()}%`);
+      const idx = valores.length;
+      condiciones.push(`(
+        c.titulo ILIKE $${idx}
+        OR COALESCE(c.subtitulo, '') ILIKE $${idx}
+        OR COALESCE(c.clave, '') ILIKE $${idx}
+        OR COALESCE(c.instructor_nombre, '') ILIKE $${idx}
+        OR COALESCE(c.descripcion, '') ILIKE $${idx}
+      )`);
+    }
+
+    const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT
+           c.*,
+           COALESCE(ins.total_inscritos, 0)::int AS total_inscritos
+         FROM public.cursos_diplomados c
+         LEFT JOIN (
+           SELECT curso_id, COUNT(*) AS total_inscritos
+           FROM public.inscripciones_cursos_diplomados
+           WHERE estatus <> 'baja'
+           GROUP BY curso_id
+         ) ins ON ins.curso_id = c.curso_id
+         ${whereClause}
+         ORDER BY c.destacado DESC, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
+        valores
+      );
+      return res.json({ ok: true, tipos_disponibles: TIPOS_VALIDOS, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  router.get('/', listarCursos);
+  router.get('/list', listarCursos);
+
+  // =========================================================================
+  // 2. INSCRIPCIONES A CURSOS / DIPLOMADOS (CONTROL ESCOLAR)
+  // =========================================================================
+
+  router.get('/inscripciones', async (req, res) => {
+    const { curso_id = '', persona_id = '', estatus = '', q = '' } = req.query || {};
+    const condiciones = [];
+    const valores = [];
+
+    if (String(curso_id).trim()) {
+      if (!UUID_REGEX.test(String(curso_id).trim())) {
+        return res.status(400).json({ ok: false, error: 'curso_id inválido' });
+      }
+      valores.push(String(curso_id).trim());
+      condiciones.push(`i.curso_id = $${valores.length}::uuid`);
+    }
+
+    if (String(persona_id).trim()) {
+      if (!UUID_REGEX.test(String(persona_id).trim())) {
+        return res.status(400).json({ ok: false, error: 'persona_id inválido' });
+      }
+      valores.push(String(persona_id).trim());
+      condiciones.push(`i.persona_id = $${valores.length}::uuid`);
+    }
+
+    if (String(estatus).trim()) {
+      valores.push(String(estatus).trim());
+      condiciones.push(`i.estatus = $${valores.length}`);
+    }
+
+    if (String(q).trim()) {
+      valores.push(`%${String(q).trim()}%`);
+      const idx = valores.length;
+      condiciones.push(`(
+        i.folio_inscripcion ILIKE $${idx}
+        OR COALESCE(i.folio_constancia, '') ILIKE $${idx}
+        OR c.titulo ILIKE $${idx}
+        OR COALESCE(c.clave, '') ILIKE $${idx}
+        OR p.nombre ILIKE $${idx}
+        OR p.apellido_paterno ILIKE $${idx}
+        OR COALESCE(p.apellido_materno, '') ILIKE $${idx}
+        OR p.email_personal ILIKE $${idx}
+        OR COALESCE(al.matricula, '') ILIKE $${idx}
+      )`);
+    }
+
+    const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT
+           i.*,
+           c.tipo AS tipo_programa,
+           c.clave AS clave_programa,
+           c.titulo AS titulo_programa,
+           c.modalidad AS modalidad_programa,
+           c.duracion_horas,
+           p.nombre,
+           p.apellido_paterno,
+           p.apellido_materno,
+           p.email_personal,
+           p.telefono_movil,
+           al.matricula,
+           COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado,
+           GREATEST(i.monto_neto - COALESCE(pg.total_pagado, 0), 0)::numeric(12,2) AS saldo_pendiente,
+           CASE
+             WHEN i.monto_neto <= 0 OR COALESCE(pg.total_pagado, 0) >= i.monto_neto THEN 'pagado'
+             WHEN COALESCE(pg.total_pagado, 0) > 0 THEN 'parcial'
+             ELSE 'pendiente'
+           END AS estatus_pago
+         FROM public.inscripciones_cursos_diplomados i
+         JOIN public.cursos_diplomados c ON c.curso_id = i.curso_id
+         JOIN public.personas p ON p.persona_id = i.persona_id
+         LEFT JOIN LATERAL (
+           SELECT alumno_id, matricula
+           FROM public.alumnos
+           WHERE persona_id = i.persona_id
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) al ON TRUE
+         LEFT JOIN (
+           SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
+           FROM public.pagos_cursos_diplomados
+           GROUP BY inscripcion_cd_id
+         ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
+         ${whereClause}
+         ORDER BY i.created_at DESC`,
+        valores
+      );
+
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Inscribir alumno/persona (permite seleccionar persona existente o registrar persona rápida y pago inicial)
+  router.post('/inscripciones', async (req, res) => {
+    const body = req.body || {};
+    const cursoId = String(body.curso_id || '').trim();
+    if (!UUID_REGEX.test(cursoId)) {
+      return res.status(400).json({ ok: false, error: 'curso_id válido es obligatorio' });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const cursoRes = await client.query(
+        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid FOR UPDATE`,
+        [cursoId]
+      );
+      if (!cursoRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Curso o diplomado no encontrado' });
+      }
+      const curso = cursoRes.rows[0];
+      if (!curso.activo) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: 'El programa está inactivo y no admite inscripciones' });
+      }
+
+      if (curso.cupo_maximo !== null && Number(curso.cupo_maximo) > 0) {
+        const countRes = await client.query(
+          `SELECT COUNT(*)::int AS total
+           FROM public.inscripciones_cursos_diplomados
+           WHERE curso_id = $1::uuid AND estatus <> 'baja'`,
+          [cursoId]
+        );
+        if (countRes.rows[0].total >= Number(curso.cupo_maximo)) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ ok: false, error: `Cupo máximo alcanzado (${curso.cupo_maximo})` });
+        }
+      }
+
+      let personaId = String(body.persona_id || '').trim();
+
+      // Si no viene persona_id, permite alta rápida de persona en public.personas
+      if (!personaId) {
+        const nombre = String(body.nombre || '').trim();
+        const apellidoPaterno = String(body.apellido_paterno || '').trim();
+        const apellidoMaterno = body.apellido_materno ? String(body.apellido_materno).trim() : null;
+        const emailPersonal = String(body.email_personal || '').trim().toLowerCase();
+        const telefonoMovil = body.telefono_movil ? String(body.telefono_movil).trim() : null;
+        const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
+
+        if (!nombre || !apellidoPaterno || !emailPersonal) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            ok: false,
+            error: 'Selecciona una persona existente o captura nombre, apellido_paterno y email_personal'
+          });
+        }
+
+        const existingPer = await client.query(
+          `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
+          [emailPersonal]
+        );
+
+        if (existingPer.rows.length) {
+          personaId = existingPer.rows[0].persona_id;
+        } else {
+          const newPer = await client.query(
+            `INSERT INTO public.personas (
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, empresa_actual
+             )
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING persona_id`,
+            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, empresaActual]
+          );
+          personaId = newPer.rows[0].persona_id;
+        }
+      } else if (!UUID_REGEX.test(personaId)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: 'persona_id inválido' });
+      }
+
+      // Buscar si ya tiene registro en public.alumnos para vincular alumno_id
+      const alumRes = await client.query(
+        `SELECT alumno_id FROM public.alumnos WHERE persona_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
+        [personaId]
+      );
+      const alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
+
+      const costoPactado = body.costo_pactado !== undefined && body.costo_pactado !== ''
+        ? Number(body.costo_pactado)
+        : Number(curso.precio || 0);
+      const descuentoAplicado = body.descuento_aplicado !== undefined && body.descuento_aplicado !== ''
+        ? Number(body.descuento_aplicado)
+        : 0;
+      const folioInscripcion = generarFolio(
+        curso.tipo === 'Diplomado' ? 'DIP' : (curso.tipo === 'Mini Curso' ? 'MC' : 'CUR')
+      );
+
+      const inscRes = await client.query(
+        `INSERT INTO public.inscripciones_cursos_diplomados (
+           curso_id, persona_id, alumno_id, folio_inscripcion, fecha_inscripcion,
+           estatus, costo_pactado, descuento_aplicado, moneda, observaciones
+         )
+         VALUES (
+           $1::uuid, $2::uuid, $3::uuid, $4, COALESCE($5::date, CURRENT_DATE),
+           'inscrito', $6::numeric, $7::numeric, $8, $9
+         )
+         RETURNING *`,
+        [
+          cursoId,
+          personaId,
+          alumnoId,
+          folioInscripcion,
+          body.fecha_inscripcion || null,
+          costoPactado,
+          descuentoAplicado,
+          curso.moneda || 'MXN',
+          body.observaciones ? String(body.observaciones).trim() : null
+        ]
+      );
+
+      const inscripcion = inscRes.rows[0];
+      let pagoInicial = null;
+
+      const montoInicial = Number(body.pago_inicial || 0);
+      if (montoInicial > 0) {
+        if (montoInicial > Number(inscripcion.monto_neto)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            ok: false,
+            error: `El pago inicial ($${montoInicial}) no puede superar el monto neto ($${inscripcion.monto_neto})`
+          });
+        }
+
+        const pagoRes = await client.query(
+          `INSERT INTO public.pagos_cursos_diplomados (
+             inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, notas
+           )
+           VALUES ($1::uuid, $2::numeric, $3, $4, $5)
+           RETURNING *`,
+          [
+            inscripcion.inscripcion_cd_id,
+            montoInicial,
+            body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
+            body.referencia_pago ? String(body.referencia_pago).trim() : null,
+            'Pago inicial al inscribir'
+          ]
+        );
+        pagoInicial = pagoRes.rows[0];
+      }
+
+      await client.query('COMMIT');
+      return res.status(201).json({
+        ok: true,
+        data: inscripcion,
+        pago_inicial: pagoInicial
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      if (err.code === '23505') {
+        return res.status(409).json({
+          ok: false,
+          error: 'Esta persona ya se encuentra inscrita en este curso o diplomado'
+        });
+      }
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // Actualizar estatus académico, asistencia, calificación o emitir constancia
+  router.patch('/inscripciones/:inscripcionCdId', async (req, res) => {
+    const { inscripcionCdId } = req.params;
+    if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
+      return res.status(400).json({ ok: false, error: 'inscripcion_cd_id inválido' });
+    }
+
+    const body = req.body || {};
+    if (body.estatus && !ESTATUS_INSCRIPCION_VALIDOS.includes(body.estatus)) {
+      return res.status(400).json({
+        ok: false,
+        error: `Estatus inválido. Valores permitidos: ${ESTATUS_INSCRIPCION_VALIDOS.join(', ')}`
+      });
+    }
+
+    const emitirConstancia = normalizarBooleano(body.emitir_constancia, false)
+      || body.estatus === 'constancia_emitida';
+
+    try {
+      const { rows } = await pool.query(
+        `UPDATE public.inscripciones_cursos_diplomados
+         SET estatus = COALESCE($1, estatus),
+             porcentaje_asistencia = COALESCE($2::numeric, porcentaje_asistencia),
+             calificacion_final = COALESCE($3::numeric, calificacion_final),
+             descuento_aplicado = COALESCE($4::numeric, descuento_aplicado),
+             observaciones = COALESCE($5, observaciones),
+             folio_constancia = CASE
+               WHEN $6::boolean AND folio_constancia IS NULL THEN $7
+               ELSE folio_constancia
+             END,
+             fecha_constancia = CASE
+               WHEN $6::boolean AND fecha_constancia IS NULL THEN CURRENT_DATE
+               ELSE fecha_constancia
+             END,
+             updated_at = NOW()
+         WHERE inscripcion_cd_id = $8::uuid
+         RETURNING *`,
+        [
+          body.estatus || null,
+          body.porcentaje_asistencia !== undefined && body.porcentaje_asistencia !== ''
+            ? Number(body.porcentaje_asistencia)
+            : null,
+          body.calificacion_final !== undefined && body.calificacion_final !== ''
+            ? Number(body.calificacion_final)
+            : null,
+          body.descuento_aplicado !== undefined && body.descuento_aplicado !== ''
+            ? Number(body.descuento_aplicado)
+            : null,
+          body.observaciones !== undefined ? body.observaciones : null,
+          emitirConstancia,
+          generarFolio('CONST'),
+          String(inscripcionCdId).trim()
+        ]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
+      }
+      return res.json({ ok: true, data: rows[0] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // =========================================================================
+  // 3. PAGOS / ABONOS DE INSCRIPCIONES A CURSOS Y DIPLOMADOS
+  // =========================================================================
+
+  router.get('/inscripciones/:inscripcionCdId/pagos', async (req, res) => {
+    const { inscripcionCdId } = req.params;
+    if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
+      return res.status(400).json({ ok: false, error: 'inscripcion_cd_id inválido' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT *
+         FROM public.pagos_cursos_diplomados
+         WHERE inscripcion_cd_id = $1::uuid
+         ORDER BY fecha_pago DESC, created_at DESC`,
+        [String(inscripcionCdId).trim()]
+      );
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/inscripciones/:inscripcionCdId/pagos', async (req, res) => {
+    const { inscripcionCdId } = req.params;
+    if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
+      return res.status(400).json({ ok: false, error: 'inscripcion_cd_id inválido' });
+    }
+
+    const body = req.body || {};
+    const montoPagado = Number(body.monto_pagado || 0);
+    if (Number.isNaN(montoPagado) || montoPagado <= 0) {
+      return res.status(400).json({ ok: false, error: 'El monto_pagado debe ser mayor a 0' });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const inscRes = await client.query(
+        `SELECT
+           i.*,
+           COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado
+         FROM public.inscripciones_cursos_diplomados i
+         LEFT JOIN (
+           SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
+           FROM public.pagos_cursos_diplomados
+           GROUP BY inscripcion_cd_id
+         ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
+         WHERE i.inscripcion_cd_id = $1::uuid
+         FOR UPDATE OF i`,
+        [String(inscripcionCdId).trim()]
+      );
+
+      if (!inscRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
+      }
+
+      const insc = inscRes.rows[0];
+      const saldoPendiente = Math.max(Number(insc.monto_neto) - Number(insc.total_pagado), 0);
+
+      if (montoPagado > saldoPendiente + 0.009) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          ok: false,
+          error: `El abono ($${montoPagado}) supera el saldo pendiente ($${saldoPendiente.toFixed(2)})`
+        });
+      }
+
+      const pagoRes = await client.query(
+        `INSERT INTO public.pagos_cursos_diplomados (
+           inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, fecha_pago, notas
+         )
+         VALUES (
+           $1::uuid, $2::numeric, $3, $4, COALESCE($5::date, CURRENT_DATE), $6
+         )
+         RETURNING *`,
+        [
+          String(inscripcionCdId).trim(),
+          montoPagado,
+          body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
+          body.referencia_pago ? String(body.referencia_pago).trim() : null,
+          body.fecha_pago || null,
+          body.notas ? String(body.notas).trim() : null
+        ]
+      );
+
+      await client.query('COMMIT');
+      return res.status(201).json({
+        ok: true,
+        data: pagoRes.rows[0],
+        saldo_restante: Math.max(saldoPendiente - montoPagado, 0)
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // =========================================================================
+  // 4. OBTENER, CREAR, EDITAR Y ELIMINAR PROGRAMA POR ID
+  // =========================================================================
+
+  router.get('/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(String(id).trim())) {
+      return res.status(400).json({ ok: false, error: 'ID inválido' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
+        [String(id).trim()]
+      );
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
+      }
+      return res.json({ ok: true, data: rows[0] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  async function crearCurso(req, res) {
+    const body = req.body || {};
+    const tipoNorm = normalizarTipo(body.tipo);
+    const titulo = body.titulo ? String(body.titulo).trim() : '';
+
+    if (!tipoNorm) {
+      return res.status(400).json({
+        ok: false,
+        error: `El campo "tipo" es obligatorio y debe ser uno de: ${TIPOS_VALIDOS.join(', ')}`
+      });
+    }
+
+    if (!titulo) {
+      return res.status(400).json({
+        ok: false,
+        error: 'El campo "titulo" es obligatorio'
+      });
+    }
+
+    const slugFinal = body.slug && String(body.slug).trim()
+      ? generarSlug(body.slug)
+      : `${generarSlug(titulo)}-${Date.now().toString().slice(-4)}`;
+
+    const temarioNorm = normalizarTemario(body.temario);
+    const activoFinal = normalizarBooleano(body.activo, true);
+    const destacadoFinal = normalizarBooleano(body.destacado, false);
+
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO public.cursos_diplomados (
+           tipo, clave, titulo, slug, subtitulo, descripcion, temario,
+           modalidad, duracion_horas, duracion_texto, precio, moneda,
+           imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+           destacado, activo
+         )
+         VALUES (
+           $1, $2, $3, $4, $5, $6, COALESCE($7::jsonb, '[]'::jsonb),
+           $8, $9::numeric, $10, $11::numeric, $12,
+           $13, $14, $15::int, $16::date, $17::date,
+           $18::boolean, $19::boolean
+         )
+         RETURNING *`,
+        [
+          tipoNorm,
+          body.clave ? String(body.clave).trim() : null,
+          titulo,
+          slugFinal,
+          body.subtitulo ? String(body.subtitulo).trim() : null,
+          body.descripcion ?? null,
+          temarioNorm ? JSON.stringify(temarioNorm) : null,
+          body.modalidad ? String(body.modalidad).trim() : 'Mixta',
+          body.duracion_horas !== undefined && body.duracion_horas !== '' ? Number(body.duracion_horas) : null,
+          body.duracion_texto ? String(body.duracion_texto).trim() : null,
+          body.precio !== undefined && body.precio !== '' ? Number(body.precio) : 0,
+          body.moneda ? String(body.moneda).trim().toUpperCase() : 'MXN',
+          body.imagen_url ? String(body.imagen_url).trim() : null,
+          body.instructor_nombre ? String(body.instructor_nombre).trim() : null,
+          body.cupo_maximo !== undefined && body.cupo_maximo !== '' ? Number(body.cupo_maximo) : null,
+          body.fecha_inicio || null,
+          body.fecha_fin || null,
+          destacadoFinal,
+          activoFinal
+        ]
+      );
+
+      return res.status(201).json({ ok: true, data: rows[0] });
+    } catch (err) {
+      if (err.code === '23505') {
+        return res.status(409).json({ ok: false, error: 'Ya existe un registro con esa clave o slug' });
+      }
+      if (err.code === '23514') {
+        return res.status(400).json({ ok: false, error: 'Valor fuera de restricción en base de datos' });
+      }
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  router.post('/', crearCurso);
+  router.post('/create', crearCurso);
+
+  async function editarCurso(req, res) {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(String(id).trim())) {
+      return res.status(400).json({ ok: false, error: 'ID inválido' });
+    }
+
+    const body = req.body || {};
+    let tipoNorm = null;
+    if (body.tipo !== undefined && body.tipo !== null && String(body.tipo).trim() !== '') {
+      tipoNorm = normalizarTipo(String(body.tipo));
+      if (!tipoNorm) {
+        return res.status(400).json({
+          ok: false,
+          error: `Tipo inválido. Opciones permitidas: ${TIPOS_VALIDOS.join(', ')}`
+        });
+      }
+    }
+
+    const temarioNorm = normalizarTemario(body.temario);
+    const activoNorm = normalizarBooleano(body.activo, null);
+    const destacadoNorm = normalizarBooleano(body.destacado, null);
+
+    try {
+      const { rows } = await pool.query(
+        `UPDATE public.cursos_diplomados
+         SET tipo = COALESCE($1, tipo),
+             clave = COALESCE($2, clave),
+             titulo = COALESCE(NULLIF($3, ''), titulo),
+             slug = COALESCE(NULLIF($4, ''), slug),
+             subtitulo = COALESCE($5, subtitulo),
+             descripcion = COALESCE($6, descripcion),
+             temario = COALESCE($7::jsonb, temario),
+             modalidad = COALESCE(NULLIF($8, ''), modalidad),
+             duracion_horas = COALESCE($9::numeric, duracion_horas),
+             duracion_texto = COALESCE($10, duracion_texto),
+             precio = COALESCE($11::numeric, precio),
+             moneda = COALESCE(NULLIF($12, ''), moneda),
+             imagen_url = COALESCE($13, imagen_url),
+             instructor_nombre = COALESCE($14, instructor_nombre),
+             cupo_maximo = COALESCE($15::int, cupo_maximo),
+             fecha_inicio = COALESCE($16::date, fecha_inicio),
+             fecha_fin = COALESCE($17::date, fecha_fin),
+             destacado = COALESCE($18::boolean, destacado),
+             activo = COALESCE($19::boolean, activo),
+             updated_at = NOW()
+         WHERE curso_id = $20::uuid
+         RETURNING *`,
+        [
+          tipoNorm,
+          body.clave !== undefined ? (body.clave ? String(body.clave).trim() : null) : null,
+          body.titulo !== undefined && body.titulo !== null ? String(body.titulo).trim() : null,
+          body.slug !== undefined && body.slug !== null ? generarSlug(body.slug) : null,
+          body.subtitulo !== undefined ? (body.subtitulo ? String(body.subtitulo).trim() : null) : null,
+          body.descripcion !== undefined ? body.descripcion : null,
+          temarioNorm ? JSON.stringify(temarioNorm) : null,
+          body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
+          body.duracion_horas !== undefined && body.duracion_horas !== '' ? Number(body.duracion_horas) : null,
+          body.duracion_texto !== undefined ? (body.duracion_texto ? String(body.duracion_texto).trim() : null) : null,
+          body.precio !== undefined && body.precio !== '' ? Number(body.precio) : null,
+          body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
+          body.imagen_url !== undefined ? (body.imagen_url ? String(body.imagen_url).trim() : null) : null,
+          body.instructor_nombre !== undefined ? (body.instructor_nombre ? String(body.instructor_nombre).trim() : null) : null,
+          body.cupo_maximo !== undefined && body.cupo_maximo !== '' ? Number(body.cupo_maximo) : null,
+          body.fecha_inicio !== undefined ? (body.fecha_inicio || null) : null,
+          body.fecha_fin !== undefined ? (body.fecha_fin || null) : null,
+          destacadoNorm,
+          activoNorm,
+          String(id).trim()
+        ]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
+      }
+      return res.json({ ok: true, data: rows[0] });
+    } catch (err) {
+      if (err.code === '23505') {
+        return res.status(409).json({ ok: false, error: 'Ya existe un registro con esa clave o slug' });
+      }
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  router.put('/:id', editarCurso);
+  router.patch('/:id', editarCurso);
+  router.put('/edit/:id', editarCurso);
+  router.patch('/edit/:id', editarCurso);
+
+  async function eliminarCurso(req, res) {
+    const { id } = req.params;
+    if (!UUID_REGEX.test(String(id).trim())) {
+      return res.status(400).json({ ok: false, error: 'ID inválido' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `DELETE FROM public.cursos_diplomados
+         WHERE curso_id = $1::uuid
+         RETURNING curso_id, titulo, tipo`,
+        [String(id).trim()]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
+      }
+      return res.json({ ok: true, deleted: rows[0] });
+    } catch (err) {
+      if (err.code === '23503') {
+        return res.status(409).json({
+          ok: false,
+          error: 'No se puede eliminar porque ya tiene alumnos inscritos. Desactívalo en su lugar.'
+        });
+      }
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  router.delete('/:id', eliminarCurso);
+  router.delete('/delete/:id', eliminarCurso);
+
+  return router;
+};

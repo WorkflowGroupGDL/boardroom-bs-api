@@ -950,7 +950,7 @@ const apiKeyAuth = require('./src/middleware/apiKey');
 const menusRoutes = require('./src/routes/menus.routes');
 app.use('/api/menus', menusRoutes);
 
-const noticiasRoutes = require('./src/routes/noticias')(pool);
+const noticiasRoutes = require('./src/routes/noticias.routes')(pool);
 app.use('/api/noticias', noticiasRoutes);
 
 const academicoRoutes = require('./src/routes/academico.routes')(pool);
@@ -998,125 +998,15 @@ app.use('/api/avisos', apiKeyAuth, avisosRoutes);
 const titulacionRoutes = require('./src/routes/titulacion.routes')(pool);
 app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
 
+const cursosDiplomadosRoutes = require('./src/routes/cursos_diplomados.routes')(pool);
+app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
+
+const newslettersRoutes = require('./src/routes/newsletters.routes')(pool);
+app.use('/api/newsletters', newslettersRoutes);
+
 const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
 app.use('/api', registroAlumnoRoutes);
 
-// =======================================================
-// API DE NEWSLETTERS PARA BOARDROOM (POSTGRESQL)
-// =======================================================
-const generarSlug = (texto) =>
-  texto
-    .toString()
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, '-')
-    .replace(/[^\w\-]+/g, '')
-    .replace(/\-\-+/g, '-');
-
-app.get('/api/newsletters', async (_req, res) => {
-  try {
-    const queryText =
-      'SELECT id, slug, titulo, subtitulo, imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at FROM public.newsletters WHERE status = $1 ORDER BY published_at DESC';
-    const { rows } = await pool.query(queryText, ['publicado']);
-    return res.json(rows);
-  } catch (err) {
-    console.error('Error al leer de PostgreSQL:', err);
-    return res.status(500).json({ error: 'Error interno al leer los datos del servidor' });
-  }
-});
-
-app.get('/api/newsletters/search', async (req, res) => {
-  const query = req.query.q;
-
-  if (!query) {
-    return res.status(400).json({ error: 'Debes proporcionar un término de búsqueda en el parámetro ?q=' });
-  }
-
-  try {
-    const sqlMatch = `%${query}%`;
-    const queryText = `
-      SELECT id, slug, titulo, subtitulo, status, published_at 
-      FROM public.newsletters 
-      WHERE (titulo ILIKE $1 OR contenido_html ILIKE $1 OR contenido_texto ILIKE $1)
-      AND status = 'publicado'
-    `;
-    const { rows } = await pool.query(queryText, [sqlMatch]);
-
-    return res.json({
-      busqueda: query,
-      totalResultados: rows.length,
-      resultados: rows,
-    });
-  } catch (err) {
-    console.error('Error en la búsqueda de PostgreSQL:', err);
-    return res.status(500).json({ error: 'Error interno al realizar la búsqueda' });
-  }
-});
-
-app.get('/api/newsletters/:slug', async (req, res) => {
-  const blogSlug = req.params.slug;
-
-  try {
-    const queryText = 'SELECT * FROM public.newsletters WHERE slug = $1';
-    const { rows } = await pool.query(queryText, [blogSlug]);
-
-    if (rows.length === 0) {
-      return res.status(404).json({ error: 'Newsletter no encontrado' });
-    }
-
-    pool
-      .query('UPDATE public.newsletters SET total_vistas_web = total_vistas_web + 1 WHERE slug = $1', [blogSlug])
-      .catch((err) => console.error(err));
-
-    return res.json(rows[0]);
-  } catch (err) {
-    console.error('Error al obtener el newsletter de PostgreSQL:', err);
-    return res.status(500).json({ error: 'Error interno al buscar la publicación' });
-  }
-});
-
-app.post('/api/newsletters', async (req, res) => {
-  const { titulo, subtitulo, contenido_html, contenido_texto, imagen_destacada_url, autor_nombre, es_exclusivo } = req.body || {};
-
-  if (!titulo || !contenido_html || !contenido_texto) {
-    return res.status(400).json({ error: 'El título, contenido_html y contenido_texto son obligatorios.' });
-  }
-
-  try {
-    const slug = generarSlug(titulo);
-    const status = 'publicado';
-    const published_at = new Date();
-
-    const queryText = `
-      INSERT INTO public.newsletters 
-      (slug, titulo, subtitulo, contenido_html, contenido_texto, imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at) 
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) 
-      RETURNING *
-    `;
-
-    const values = [
-      slug,
-      titulo,
-      subtitulo || null,
-      contenido_html,
-      contenido_texto,
-      imagen_destacada_url || null,
-      autor_nombre || 'Equipo Boardroom',
-      es_exclusivo || false,
-      status,
-      published_at,
-    ];
-
-    const { rows } = await pool.query(queryText, values);
-    return res.status(201).json(rows[0]);
-  } catch (err) {
-    console.error('Error al guardar en PostgreSQL:', err);
-    if (err.code === '23505') {
-      return res.status(400).json({ error: 'Ya existe una publicación con un título idéntico o muy similar.' });
-    }
-    return res.status(500).json({ error: 'Error interno al intentar guardar la publicación.' });
-  }
-});
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
