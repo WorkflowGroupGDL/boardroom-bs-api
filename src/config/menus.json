@@ -39,7 +39,7 @@
       { "titulo": "Biblioteca de Casos", "url": "editor-casos", "icono": "fa-archive" },
       { "titulo": "Guías y Documentos", "url": "editor-guias", "icono": "fa-file-alt" },
       { "titulo": "Gestor de Clases (JSON)", "url": "editor-clases", "icono": "fa-file-code" },
-      { "titulo": "Biblioteca de Casos", "url":="editor-casos", "icono":="fa-archive" },
+      { "titulo": "Biblioteca de Casos", "url":="editor-casos", "icono": "fa-archive" },
       { "titulo": "Guías y Documentos", "url": "editor-guias", "icono": "fa-file-alt" },
       { "titulo": "Control Escolar", "url": "administracion.html", "icono": "fa-book-reader" },
       { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" },
