@@ -29,7 +29,8 @@
       { "titulo": "Control de Inscripciones", "url": "admin-inscripciones", "icono": "fa-tasks" },
       { "titulo": "Registro de Calificaciones", "url": "admin-calificaciones", "icono": "fa-check-double" },
       { "titulo": "Reportes Académicos", "url": "admin-reportes", "icono": "fa-chart-bar" },
-      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" }
+      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" },
+      { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" }
     ],
     "Editor": [
       { "titulo": "Gestor de Clases (JSON)", "url": "editor-clases", "icono": "fa-file-code" },
@@ -38,7 +39,8 @@
       { "titulo": "Gestor de Clases (JSON)", "url": "editor-clases", "icono": "fa-file-code" },
       { "titulo": "Biblioteca de Casos", "url": "editor-casos", "icono": "fa-archive" },
       { "titulo": "Guías y Documentos", "url": "editor-guias", "icono": "fa-file-alt" },
-      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" }
+      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" },
+      { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" }
     ],
     "Director": [
       { "titulo": "Mis Clases Asignadas", "url": "director-clases", "icono": "fa-chalkboard-teacher" },
@@ -49,7 +51,8 @@
       { "titulo": "Biblioteca de Casos", "url": "director-casos", "icono": "fa-archive" },
       { "titulo": "Guías y Documentos", "url": "director-guias", "icono": "fa-file-alt" },
       { "titulo": "Alertas Alumnos", "url": "director-alertas", "icono": "fa-book-reader" },
-      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" }
+      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" },
+      { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" }
     ],
     "SuperAdmin": [
       { "titulo": "Panel Global", "url": "su-dashboard", "icono": "fa-tachometer-alt" },
@@ -57,7 +60,8 @@
       { "titulo": "Sincronización HubSpot", "url": "su-hubspot", "icono": "fa-sync" },
       { "titulo": "Configuración del Sistema", "url": "su-config", "icono": "fa-cog" },
       { "titulo": "Noticias", "url": "su-noticias-admin.html", "icono": "fa-newspaper" },
-      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" }
+      { "titulo": "Administracion", "url": "administracion.html", "icono": "fa-book-reader" },
+      { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" }
     ],
     "Docente": [
       { "titulo": "Mis Cursos Impartidos", "url": "docente-cursos", "icono": "fa-chalkboard" },
