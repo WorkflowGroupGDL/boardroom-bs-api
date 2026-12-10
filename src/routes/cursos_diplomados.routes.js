@@ -42,21 +42,36 @@ function normalizarBooleano(val, fallback = null) {
   return fallback;
 }
 
+function normalizarNumero(val, fallback = null) {
+  if (val === undefined || val === null || String(val).trim() === '') return fallback;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function normalizarFecha(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
 function normalizarTemario(temario) {
-  if (temario === undefined || temario === null || temario === '') return null;
-  if (Array.isArray(temario)) return temario;
+  if (temario === undefined || temario === null || temario === '') return [];
+  if (Array.isArray(temario)) return temario.map((x) => String(x).trim()).filter(Boolean);
   if (typeof temario === 'string') {
+    const trimmed = temario.trim();
+    if (!trimmed) return [];
     try {
-      const parsed = JSON.parse(temario);
-      return Array.isArray(parsed) ? parsed : [temario];
+      const parsed = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed : [String(parsed)];
     } catch {
-      return temario
+      return trimmed
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean);
     }
   }
-  return null;
+  return [];
 }
 
 function generarFolio(prefijo = 'CD') {
@@ -68,10 +83,7 @@ function generarFolio(prefijo = 'CD') {
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
 
-  // =========================================================================
-  // 1. CATÁLOGO DE CURSOS, DIPLOMADOS Y MINI CURSOS
-  // =========================================================================
-
+  // 1. CATÁLOGO
   async function listarCursos(req, res) {
     const { tipo = '', q = '', activo = '' } = req.query || {};
     const condiciones = [];
@@ -134,10 +146,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   router.get('/', listarCursos);
   router.get('/list', listarCursos);
 
-  // =========================================================================
-  // 2. INSCRIPCIONES A CURSOS / DIPLOMADOS (CONTROL ESCOLAR)
-  // =========================================================================
-
+  // 2. INSCRIPCIONES
   router.get('/inscripciones', async (req, res) => {
     const { curso_id = '', persona_id = '', estatus = '', q = '' } = req.query || {};
     const condiciones = [];
@@ -230,7 +239,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
   });
 
-  // Inscribir alumno/persona (permite seleccionar persona existente o registrar persona rápida y pago inicial)
   router.post('/inscripciones', async (req, res) => {
     const body = req.body || {};
     const cursoId = String(body.curso_id || '').trim();
@@ -256,22 +264,22 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         return res.status(400).json({ ok: false, error: 'El programa está inactivo y no admite inscripciones' });
       }
 
-      if (curso.cupo_maximo !== null && Number(curso.cupo_maximo) > 0) {
+      const cupoMax = normalizarNumero(curso.cupo_maximo, null);
+      if (cupoMax !== null && cupoMax > 0) {
         const countRes = await client.query(
           `SELECT COUNT(*)::int AS total
            FROM public.inscripciones_cursos_diplomados
            WHERE curso_id = $1::uuid AND estatus <> 'baja'`,
           [cursoId]
         );
-        if (countRes.rows[0].total >= Number(curso.cupo_maximo)) {
+        if (countRes.rows[0].total >= cupoMax) {
           await client.query('ROLLBACK');
-          return res.status(409).json({ ok: false, error: `Cupo máximo alcanzado (${curso.cupo_maximo})` });
+          return res.status(409).json({ ok: false, error: `Cupo máximo alcanzado (${cupoMax})` });
         }
       }
 
       let personaId = String(body.persona_id || '').trim();
 
-      // Si no viene persona_id, permite alta rápida de persona en public.personas
       if (!personaId) {
         const nombre = String(body.nombre || '').trim();
         const apellidoPaterno = String(body.apellido_paterno || '').trim();
@@ -311,19 +319,15 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         return res.status(400).json({ ok: false, error: 'persona_id inválido' });
       }
 
-      // Buscar si ya tiene registro en public.alumnos para vincular alumno_id
       const alumRes = await client.query(
         `SELECT alumno_id FROM public.alumnos WHERE persona_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
         [personaId]
       );
       const alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
 
-      const costoPactado = body.costo_pactado !== undefined && body.costo_pactado !== ''
-        ? Number(body.costo_pactado)
-        : Number(curso.precio || 0);
-      const descuentoAplicado = body.descuento_aplicado !== undefined && body.descuento_aplicado !== ''
-        ? Number(body.descuento_aplicado)
-        : 0;
+      const costoPactado = normalizarNumero(body.costo_pactado, Number(curso.precio || 0)) ?? 0;
+      const descuentoAplicado = normalizarNumero(body.descuento_aplicado, 0) ?? 0;
+      const fechaInscripcion = normalizarFecha(body.fecha_inscripcion);
       const folioInscripcion = generarFolio(
         curso.tipo === 'Diplomado' ? 'DIP' : (curso.tipo === 'Mini Curso' ? 'MC' : 'CUR')
       );
@@ -343,7 +347,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           personaId,
           alumnoId,
           folioInscripcion,
-          body.fecha_inscripcion || null,
+          fechaInscripcion,
           costoPactado,
           descuentoAplicado,
           curso.moneda || 'MXN',
@@ -354,7 +358,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const inscripcion = inscRes.rows[0];
       let pagoInicial = null;
 
-      const montoInicial = Number(body.pago_inicial || 0);
+      const montoInicial = normalizarNumero(body.pago_inicial, 0) ?? 0;
       if (montoInicial > 0) {
         if (montoInicial > Number(inscripcion.monto_neto)) {
           await client.query('ROLLBACK');
@@ -401,7 +405,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
   });
 
-  // Actualizar estatus académico, asistencia, calificación o emitir constancia
   router.patch('/inscripciones/:inscripcionCdId', async (req, res) => {
     const { inscripcionCdId } = req.params;
     if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
@@ -440,16 +443,10 @@ module.exports = function createCursosDiplomadosRouter(pool) {
          RETURNING *`,
         [
           body.estatus || null,
-          body.porcentaje_asistencia !== undefined && body.porcentaje_asistencia !== ''
-            ? Number(body.porcentaje_asistencia)
-            : null,
-          body.calificacion_final !== undefined && body.calificacion_final !== ''
-            ? Number(body.calificacion_final)
-            : null,
-          body.descuento_aplicado !== undefined && body.descuento_aplicado !== ''
-            ? Number(body.descuento_aplicado)
-            : null,
-          body.observaciones !== undefined ? body.observaciones : null,
+          normalizarNumero(body.porcentaje_asistencia, null),
+          normalizarNumero(body.calificacion_final, null),
+          normalizarNumero(body.descuento_aplicado, null),
+          body.observaciones !== undefined ? String(body.observaciones) : null,
           emitirConstancia,
           generarFolio('CONST'),
           String(inscripcionCdId).trim()
@@ -465,10 +462,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
   });
 
-  // =========================================================================
-  // 3. PAGOS / ABONOS DE INSCRIPCIONES A CURSOS Y DIPLOMADOS
-  // =========================================================================
-
+  // 3. PAGOS
   router.get('/inscripciones/:inscripcionCdId/pagos', async (req, res) => {
     const { inscripcionCdId } = req.params;
     if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
@@ -496,8 +490,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
 
     const body = req.body || {};
-    const montoPagado = Number(body.monto_pagado || 0);
-    if (Number.isNaN(montoPagado) || montoPagado <= 0) {
+    const montoPagado = normalizarNumero(body.monto_pagado, 0) ?? 0;
+    if (montoPagado <= 0) {
       return res.status(400).json({ ok: false, error: 'El monto_pagado debe ser mayor a 0' });
     }
 
@@ -549,7 +543,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           montoPagado,
           body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
           body.referencia_pago ? String(body.referencia_pago).trim() : null,
-          body.fecha_pago || null,
+          normalizarFecha(body.fecha_pago),
           body.notas ? String(body.notas).trim() : null
         ]
       );
@@ -568,10 +562,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
   });
 
-  // =========================================================================
-  // 4. OBTENER, CREAR, EDITAR Y ELIMINAR PROGRAMA POR ID
-  // =========================================================================
-
+  // 4. CRUD PROGRAMA
   router.get('/:id', async (req, res) => {
     const { id } = req.params;
     if (!UUID_REGEX.test(String(id).trim())) {
@@ -628,7 +619,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            destacado, activo
          )
          VALUES (
-           $1, $2, $3, $4, $5, $6, COALESCE($7::jsonb, '[]'::jsonb),
+           $1, $2, $3, $4, $5, $6, $7::jsonb,
            $8, $9::numeric, $10, $11::numeric, $12,
            $13, $14, $15::int, $16::date, $17::date,
            $18::boolean, $19::boolean
@@ -641,17 +632,17 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           slugFinal,
           body.subtitulo ? String(body.subtitulo).trim() : null,
           body.descripcion ?? null,
-          temarioNorm ? JSON.stringify(temarioNorm) : null,
+          JSON.stringify(temarioNorm),
           body.modalidad ? String(body.modalidad).trim() : 'Mixta',
-          body.duracion_horas !== undefined && body.duracion_horas !== '' ? Number(body.duracion_horas) : null,
+          normalizarNumero(body.duracion_horas, null),
           body.duracion_texto ? String(body.duracion_texto).trim() : null,
-          body.precio !== undefined && body.precio !== '' ? Number(body.precio) : 0,
+          normalizarNumero(body.precio, 0) ?? 0,
           body.moneda ? String(body.moneda).trim().toUpperCase() : 'MXN',
           body.imagen_url ? String(body.imagen_url).trim() : null,
           body.instructor_nombre ? String(body.instructor_nombre).trim() : null,
-          body.cupo_maximo !== undefined && body.cupo_maximo !== '' ? Number(body.cupo_maximo) : null,
-          body.fecha_inicio || null,
-          body.fecha_fin || null,
+          normalizarNumero(body.cupo_maximo, null),
+          normalizarFecha(body.fecha_inicio),
+          normalizarFecha(body.fecha_fin),
           destacadoFinal,
           activoFinal
         ]
@@ -690,7 +681,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       }
     }
 
-    const temarioNorm = normalizarTemario(body.temario);
+    const temarioNorm = body.temario !== undefined ? normalizarTemario(body.temario) : null;
     const activoNorm = normalizarBooleano(body.activo, null);
     const destacadoNorm = normalizarBooleano(body.destacado, null);
 
@@ -728,15 +719,15 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           body.descripcion !== undefined ? body.descripcion : null,
           temarioNorm ? JSON.stringify(temarioNorm) : null,
           body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
-          body.duracion_horas !== undefined && body.duracion_horas !== '' ? Number(body.duracion_horas) : null,
+          normalizarNumero(body.duracion_horas, null),
           body.duracion_texto !== undefined ? (body.duracion_texto ? String(body.duracion_texto).trim() : null) : null,
-          body.precio !== undefined && body.precio !== '' ? Number(body.precio) : null,
+          normalizarNumero(body.precio, null),
           body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
           body.imagen_url !== undefined ? (body.imagen_url ? String(body.imagen_url).trim() : null) : null,
           body.instructor_nombre !== undefined ? (body.instructor_nombre ? String(body.instructor_nombre).trim() : null) : null,
-          body.cupo_maximo !== undefined && body.cupo_maximo !== '' ? Number(body.cupo_maximo) : null,
-          body.fecha_inicio !== undefined ? (body.fecha_inicio || null) : null,
-          body.fecha_fin !== undefined ? (body.fecha_fin || null) : null,
+          normalizarNumero(body.cupo_maximo, null),
+          normalizarFecha(body.fecha_inicio),
+          normalizarFecha(body.fecha_fin),
           destacadoNorm,
           activoNorm,
           String(id).trim()
