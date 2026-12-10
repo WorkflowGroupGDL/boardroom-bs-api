@@ -578,41 +578,138 @@ module.exports = function createAcademicoRouter(pool) {
   });
 
   // ==========================================================================
-  // 4. KÁRDEX Y CALIFICACIONES
+  // 4. KÁRDEX Y CALIFICACIONES (alineado a public.calificaciones_kardex)
   // ==========================================================================
 
   router.post('/calificaciones', async (req, res) => {
     const {
       inscripcion_id,
-      grupo_id,
+      inscripcion_grupo_id = null,
+      grupo_id = null,
       materia_id,
-      calificacion_final,
-      porcentaje_asistencia,
-      tipo_acreditacion = 'Ordinario',
-      folio_acta_sep = null,
+      ciclo_id = null,
+      calificacion_final = null,
+      porcentaje_asistencia = null,
+      estado_academico = null,
+      es_aprobatoria = null,
+      fecha_cierre_acta = null,
+      observaciones = null,
     } = req.body;
 
+    if (!inscripcion_id || !materia_id) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Faltan campos obligatorios: inscripcion_id, materia_id'
+      });
+    }
+
     try {
-      await pool.query(
-        `CALL public.sp_asentar_calificacion($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          inscripcion_id,
-          grupo_id,
-          materia_id,
-          calificacion_final,
-          porcentaje_asistencia,
-          tipo_acreditacion,
-          folio_acta_sep,
-        ]
+      let resolvedInscripcionGrupoId = inscripcion_grupo_id;
+      let resolvedCicloId = ciclo_id ? Number(ciclo_id) : null;
+
+      if (!resolvedInscripcionGrupoId && grupo_id) {
+        const igRes = await pool.query(
+          `SELECT inscripcion_grupo_id
+           FROM public.inscripciones_grupo
+           WHERE inscripcion_id = $1::uuid AND grupo_id = $2::uuid
+           LIMIT 1`,
+          [inscripcion_id, grupo_id]
+        );
+        resolvedInscripcionGrupoId = igRes.rows[0]?.inscripcion_grupo_id || null;
+      }
+
+      if (!resolvedCicloId && grupo_id) {
+        const gcRes = await pool.query(
+          `SELECT ciclo_id FROM public.grupos_clase WHERE grupo_id = $1::uuid LIMIT 1`,
+          [grupo_id]
+        );
+        resolvedCicloId = gcRes.rows[0]?.ciclo_id ?? null;
+      }
+
+      if (!resolvedCicloId) {
+        const ipRes = await pool.query(
+          `SELECT ciclo_ingreso_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid LIMIT 1`,
+          [inscripcion_id]
+        );
+        resolvedCicloId = ipRes.rows[0]?.ciclo_ingreso_id ?? null;
+      }
+
+      if (!resolvedInscripcionGrupoId || !resolvedCicloId) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Se requiere inscripcion_grupo_id (o grupo_id válido) y ciclo_id para registrar en calificaciones_kardex'
+        });
+      }
+
+      const calNum = calificacion_final !== null && calificacion_final !== '' ? Number(calificacion_final) : null;
+      const astNum = porcentaje_asistencia !== null && porcentaje_asistencia !== '' ? Number(porcentaje_asistencia) : null;
+      const aprobadaBool = typeof es_aprobatoria === 'boolean'
+        ? es_aprobatoria
+        : (calNum != null ? calNum >= 8 : false);
+      const estadoCalc = estado_academico || (calNum == null ? 'cursando' : (aprobadaBool ? 'aprobado' : 'reprobado'));
+
+      const existing = await pool.query(
+        `SELECT kardex_id FROM public.calificaciones_kardex
+         WHERE inscripcion_grupo_id = $1::uuid`,
+        [resolvedInscripcionGrupoId]
       );
 
-      const { rows } = await pool.query(
-        `SELECT * FROM public.kardex_calificaciones
-         WHERE inscripcion_id = $1 AND grupo_id = $2 AND materia_id = $3`,
-        [inscripcion_id, grupo_id, materia_id]
-      );
+      let savedRow;
+      if (existing.rows.length) {
+        const upd = await pool.query(
+          `UPDATE public.calificaciones_kardex
+           SET inscripcion_id = $1::uuid,
+               materia_id = $2::int,
+               ciclo_id = $3::int,
+               calificacion_final = COALESCE($4::numeric, calificacion_final),
+               porcentaje_asistencia = COALESCE($5::numeric, porcentaje_asistencia),
+               estado_academico = $6,
+               es_aprobatoria = $7,
+               fecha_cierre_acta = COALESCE($8::date, fecha_cierre_acta),
+               observaciones = COALESCE($9, observaciones),
+               updated_at = NOW()
+           WHERE kardex_id = $10::uuid
+           RETURNING *`,
+          [
+            inscripcion_id,
+            Number(materia_id),
+            Number(resolvedCicloId),
+            calNum,
+            astNum,
+            estadoCalc,
+            aprobadaBool,
+            fecha_cierre_acta || null,
+            observaciones,
+            existing.rows[0].kardex_id
+          ]
+        );
+        savedRow = upd.rows[0];
+      } else {
+        const ins = await pool.query(
+          `INSERT INTO public.calificaciones_kardex (
+             inscripcion_grupo_id, inscripcion_id, materia_id, ciclo_id,
+             calificacion_final, porcentaje_asistencia, estado_academico,
+             es_aprobatoria, fecha_cierre_acta, observaciones
+           )
+           VALUES ($1::uuid, $2::uuid, $3::int, $4::int, $5::numeric, $6::numeric, $7, $8, $9::date, $10)
+           RETURNING *`,
+          [
+            resolvedInscripcionGrupoId,
+            inscripcion_id,
+            Number(materia_id),
+            Number(resolvedCicloId),
+            calNum,
+            astNum,
+            estadoCalc,
+            aprobadaBool,
+            fecha_cierre_acta || null,
+            observaciones
+          ]
+        );
+        savedRow = ins.rows[0];
+      }
 
-      return res.json({ ok: true, data: rows[0] });
+      return res.json({ ok: true, data: savedRow });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -621,10 +718,10 @@ module.exports = function createAcademicoRouter(pool) {
   router.get('/kardex/:inscripcionId', async (req, res) => {
     try {
       const { rows } = await pool.query(
-        `SELECT kc.*, m.clave_materia_sep, m.nombre_materia, m.creditos, m.numero_periodo
-         FROM public.kardex_calificaciones kc
-         JOIN public.materias m ON m.materia_id = kc.materia_id
-         WHERE kc.inscripcion_id = $1
+        `SELECT ck.*, m.clave_materia_sep, m.nombre_materia, m.creditos, m.numero_periodo
+         FROM public.calificaciones_kardex ck
+         JOIN public.materias m ON m.materia_id = ck.materia_id
+         WHERE ck.inscripcion_id = $1::uuid
          ORDER BY m.numero_periodo, m.clave_materia_sep`,
         [req.params.inscripcionId]
       );

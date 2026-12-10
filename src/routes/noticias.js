@@ -1,4 +1,3 @@
-// api/noticias.js
 const express = require("express");
 const jwt = require("jsonwebtoken");
 
@@ -15,7 +14,7 @@ router.use((req, res, next) => {
 
   try {
     req.user = jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
-  } catch (error) {
+  } catch (_error) {
     return res.status(401).json({ message: "Sesión expirada o inválida." });
   }
 
@@ -25,7 +24,7 @@ router.use((req, res, next) => {
     return res.status(403).json({ message: "Acceso denegado." });
   }
 
-  next();
+  return next();
 });
 
 const camposTexto = {
@@ -67,6 +66,17 @@ class ApiError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+function normalizarBooleano(valor, campo) {
+  if (typeof valor === "boolean") return valor;
+  if (typeof valor === "number" && [0, 1].includes(valor)) return valor === 1;
+  if (typeof valor === "string") {
+    const limpio = valor.trim().toLowerCase();
+    if (["1", "true"].includes(limpio)) return true;
+    if (["0", "false"].includes(limpio)) return false;
+  }
+  throw new ApiError(400, `${campo} debe ser booleano o 0/1.`);
 }
 
 function normalizarDatos(body, crear = false) {
@@ -129,19 +139,12 @@ function normalizarDatos(body, crear = false) {
 
   for (const campo of ["activo", "destacada"]) {
     if (!Object.hasOwn(body, campo)) continue;
-
-    const valor = Number(body[campo]);
-
-    if (!Number.isInteger(valor) || ![0, 1].includes(valor)) {
-      throw new ApiError(400, `${campo} debe ser 0 o 1.`);
-    }
-
-    datos[campo] = valor;
+    datos[campo] = normalizarBooleano(body[campo], campo);
   }
 
   if (crear) {
-    if (!Object.hasOwn(datos, "activo")) datos.activo = 1;
-    if (!Object.hasOwn(datos, "destacada")) datos.destacada = 0;
+    if (!Object.hasOwn(datos, "activo")) datos.activo = true;
+    if (!Object.hasOwn(datos, "destacada")) datos.destacada = false;
   }
 
   if (Object.hasOwn(body, "tiempo_lectura_min")) {
@@ -220,17 +223,17 @@ function validarId(id) {
 }
 
 // Listar noticias
-router.get("/", async (req, res) => {
+router.get("/", async (_req, res) => {
   try {
     const resultado = await pool.query(`
       SELECT *
-      FROM noticias
+      FROM public.noticias
       ORDER BY fecha_publicacion DESC NULLS LAST, id DESC
     `);
 
-    res.json(resultado.rows);
+    return res.json(resultado.rows);
   } catch (error) {
-    responderError(res, error);
+    return responderError(res, error);
   }
 });
 
@@ -239,7 +242,7 @@ router.get("/:id", async (req, res) => {
   try {
     const id = validarId(req.params.id);
     const resultado = await pool.query(
-      "SELECT * FROM noticias WHERE id = $1",
+      "SELECT * FROM public.noticias WHERE id = $1::int",
       [id]
     );
 
@@ -247,9 +250,9 @@ router.get("/:id", async (req, res) => {
       return res.status(404).json({ message: "Noticia no encontrada." });
     }
 
-    res.json(resultado.rows[0]);
+    return res.json(resultado.rows[0]);
   } catch (error) {
-    responderError(res, error);
+    return responderError(res, error);
   }
 });
 
@@ -262,15 +265,15 @@ router.post("/", async (req, res) => {
     const parametros = columnas.map((_, i) => `$${i + 1}`);
 
     const resultado = await pool.query(
-      `INSERT INTO noticias (${columnas.join(", ")})
+      `INSERT INTO public.noticias (${columnas.join(", ")})
        VALUES (${parametros.join(", ")})
        RETURNING *`,
       valores
     );
 
-    res.status(201).json(resultado.rows[0]);
+    return res.status(201).json(resultado.rows[0]);
   } catch (error) {
-    responderError(res, error);
+    return responderError(res, error);
   }
 });
 
@@ -288,9 +291,9 @@ router.put("/:id", async (req, res) => {
     asignaciones.push("fecha_actualizacion = CURRENT_TIMESTAMP");
 
     const resultado = await pool.query(
-      `UPDATE noticias
+      `UPDATE public.noticias
        SET ${asignaciones.join(", ")}
-       WHERE id = $${columnas.length + 1}
+       WHERE id = $${columnas.length + 1}::int
        RETURNING *`,
       [...Object.values(datos), id]
     );
@@ -299,9 +302,9 @@ router.put("/:id", async (req, res) => {
       return res.status(404).json({ message: "Noticia no encontrada." });
     }
 
-    res.json(resultado.rows[0]);
+    return res.json(resultado.rows[0]);
   } catch (error) {
-    responderError(res, error);
+    return responderError(res, error);
   }
 });
 
@@ -310,7 +313,7 @@ router.delete("/:id", async (req, res) => {
   try {
     const id = validarId(req.params.id);
     const resultado = await pool.query(
-      "DELETE FROM noticias WHERE id = $1 RETURNING id",
+      "DELETE FROM public.noticias WHERE id = $1::int RETURNING id",
       [id]
     );
 
@@ -318,9 +321,9 @@ router.delete("/:id", async (req, res) => {
       return res.status(404).json({ message: "Noticia no encontrada." });
     }
 
-    res.status(204).end();
+    return res.status(204).end();
   } catch (error) {
-    responderError(res, error);
+    return responderError(res, error);
   }
 });
 

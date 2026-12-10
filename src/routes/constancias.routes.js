@@ -24,8 +24,8 @@ module.exports = function createConstanciasRouter(pool) {
     try {
       const alumnoRes = await pool.query(
         `SELECT ip.inscripcion_id, ip.generacion, ip.estatus AS estatus_inscripcion,
-                a.matricula, a.curp,
-                p.nombre, p.apellido_paterno, p.apellido_materno, p.email_personal,
+                a.matricula,
+                p.curp, p.nombre, p.apellido_paterno, p.apellido_materno, p.email_personal,
                 pe.clave_plan, pe.nombre_plan, pe.total_creditos_requeridos,
                 prog.nombre_programa, prog.nivel_educativo,
                 rvoe.numero_acuerdo_rvoe, rvoe.fecha_otorgamiento, rvoe.modalidad,
@@ -33,9 +33,9 @@ module.exports = function createConstanciasRouter(pool) {
          FROM public.inscripciones_programa ip
          JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
          JOIN public.personas p ON p.persona_id = a.persona_id
-         JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         JOIN public.programas_academicos prog ON prog.programa_id = pe.programa_id
-         LEFT JOIN public.rvoe_acuerdos rvoe ON rvoe.rvoe_id = pe.rvoe_id
+         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+         LEFT JOIN public.rvoes rvoe ON rvoe.rvoe_id = pe.rvoe_id
+         LEFT JOIN public.programas_academicos prog ON prog.programa_id = rvoe.programa_id
          LEFT JOIN public.cierres_academicos_alumno ca ON ca.inscripcion_id = ip.inscripcion_id
          WHERE ip.inscripcion_id = $1::uuid`,
         [inscripcionId]
@@ -121,8 +121,9 @@ module.exports = function createConstanciasRouter(pool) {
          JOIN public.inscripciones_programa ip ON ip.inscripcion_id = cc.inscripcion_id
          JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
          JOIN public.personas p ON p.persona_id = a.persona_id
-         JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         JOIN public.programas_academicos prog ON prog.programa_id = pe.programa_id
+         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+         LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+         LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
          ${whereClause}
          ORDER BY cc.fecha_emision DESC, cc.created_at DESC`,
         valores

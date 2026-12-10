@@ -177,8 +177,9 @@ module.exports = function createTitulacionRouter(pool) {
          JOIN public.inscripciones_programa ip ON ip.inscripcion_id = pt.inscripcion_id
          JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
          JOIN public.personas p ON p.persona_id = a.persona_id
-         JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         JOIN public.programas_academicos prog ON prog.programa_id = pe.programa_id
+         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+         LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+         LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
          LEFT JOIN public.docentes d ON d.docente_id = pt.director_tesis_id
          LEFT JOIN public.personas pd ON pd.persona_id = d.persona_id
          ${where}
@@ -278,8 +279,11 @@ module.exports = function createTitulacionRouter(pool) {
       observaciones
     } = req.body || {};
 
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
+      await client.query('BEGIN');
+
+      const { rows } = await client.query(
         `UPDATE public.procesos_titulacion
          SET modalidad_titulacion = COALESCE(NULLIF($1, ''), modalidad_titulacion),
              titulo_trabajo = COALESCE($2, titulo_trabajo),
@@ -304,19 +308,26 @@ module.exports = function createTitulacionRouter(pool) {
           titulacionId
         ]
       );
-      if (!rows.length) return res.status(404).json({ ok: false, error: 'Proceso no encontrado' });
+      if (!rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Proceso no encontrado' });
+      }
 
       if (estatus === 'titulado') {
-        await pool.query(
+        await client.query(
           `UPDATE public.inscripciones_programa SET estatus = 'titulado', updated_at = NOW()
            WHERE inscripcion_id = $1::uuid`,
           [rows[0].inscripcion_id]
         );
       }
 
+      await client.query('COMMIT');
       res.json({ ok: true, data: rows[0] });
     } catch (err) {
+      await client.query('ROLLBACK');
       res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
     }
   });
 

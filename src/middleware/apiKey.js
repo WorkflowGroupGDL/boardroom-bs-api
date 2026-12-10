@@ -5,7 +5,7 @@ module.exports = function apiKeyAuth(req, res, next) {
     return next();
   }
 
-  const configuredKey = process.env.API_KEY;
+  const configuredKey = String(process.env.API_KEY || '').trim();
   if (!configuredKey) {
     return res.status(500).json({
       ok: false,
@@ -13,7 +13,7 @@ module.exports = function apiKeyAuth(req, res, next) {
     });
   }
 
-  const providedKey = req.header('x-api-key') || '';
+  const providedKey = String(req.header('x-api-key') || '').trim();
   const a = Buffer.from(providedKey, 'utf8');
   const b = Buffer.from(configuredKey, 'utf8');
 

@@ -15,8 +15,9 @@ module.exports = function createCierreRouter(pool) {
        FROM public.inscripciones_programa ip
        JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
        JOIN public.personas p ON p.persona_id = a.persona_id
-       JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-       JOIN public.programas_academicos prog ON prog.programa_id = pe.programa_id
+       LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+       LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+       LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
        WHERE ip.inscripcion_id = $1::uuid`,
       [inscripcionId]
     );
@@ -165,8 +166,8 @@ module.exports = function createCierreRouter(pool) {
         OR p.nombre ILIKE $${idx}
         OR p.apellido_paterno ILIKE $${idx}
         OR COALESCE(p.apellido_materno, '') ILIKE $${idx}
-        OR pe.nombre_plan ILIKE $${idx}
-        OR prog.nombre_programa ILIKE $${idx}
+        OR COALESCE(pe.nombre_plan, '') ILIKE $${idx}
+        OR COALESCE(prog.nombre_programa, '') ILIKE $${idx}
       )`);
     }
 
@@ -194,8 +195,9 @@ module.exports = function createCierreRouter(pool) {
          FROM public.inscripciones_programa ip
          JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
          JOIN public.personas p ON p.persona_id = a.persona_id
-         JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         JOIN public.programas_academicos prog ON prog.programa_id = pe.programa_id
+         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+         LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+         LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
          LEFT JOIN public.cierres_academicos_alumno ca ON ca.inscripcion_id = ip.inscripcion_id
          ${whereClause}
          ORDER BY a.matricula ASC`,

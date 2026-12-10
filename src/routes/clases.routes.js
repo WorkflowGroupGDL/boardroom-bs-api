@@ -427,7 +427,6 @@ module.exports = function createClasesRouter(pool) {
     try {
       await client.query('BEGIN');
 
-      // 1. Obtener datos del grupo y de la materia (incluyendo seriación)
       const grupoRes = await client.query(
         `SELECT gc.grupo_id, gc.clave_grupo, gc.materia_id, gc.ciclo_id,
                 gc.cupo_maximo, gc.estatus AS estatus_grupo,
@@ -448,7 +447,6 @@ module.exports = function createClasesRouter(pool) {
 
       const grupo = grupoRes.rows[0];
 
-      // 2. Verificar inscripción de programa
       const inscRes = await client.query(
         `SELECT inscripcion_id, estatus
          FROM public.inscripciones_programa
@@ -464,7 +462,6 @@ module.exports = function createClasesRouter(pool) {
         });
       }
 
-      // 3. Revisar si el alumno ya está registrado en este grupo
       const existenteRes = await client.query(
         `SELECT inscripcion_grupo_id, estatus
          FROM public.inscripciones_grupo
@@ -473,9 +470,8 @@ module.exports = function createClasesRouter(pool) {
       );
 
       const yaInscritoActivo =
-        existenteRes.rows.length > 0 && existenteRes.rows[0].estatus !== 'baja';
+        existenteRes.rows.length > 0 && existenteRes.rows[0].estatus === 'inscrito';
 
-      // 4. Validación de cupo máximo
       const cupoRes = await client.query(
         `SELECT COUNT(*)::int AS total_inscritos
          FROM public.inscripciones_grupo
@@ -497,7 +493,6 @@ module.exports = function createClasesRouter(pool) {
         });
       }
 
-      // 5. Validación de seriación de materia
       if (grupo.materia_seriacion_id && !forzar_excepcion) {
         const seriadaRes = await client.query(
           `SELECT kardex_id, calificacion_final, estado_academico, es_aprobatoria
@@ -528,7 +523,6 @@ module.exports = function createClasesRouter(pool) {
         }
       }
 
-      // 6. Registrar o reactivar inscripción al grupo
       const igRes = await client.query(
         `INSERT INTO public.inscripciones_grupo (grupo_id, inscripcion_id, tipo_cursamiento, estatus)
          VALUES ($1::uuid, $2::uuid, $3, 'inscrito')
@@ -542,7 +536,6 @@ module.exports = function createClasesRouter(pool) {
 
       const igRow = igRes.rows[0];
 
-      // 7. Crear registro inicial en kárdex si no existe
       await client.query(
         `INSERT INTO public.calificaciones_kardex
            (inscripcion_grupo_id, inscripcion_id, materia_id, ciclo_id, estado_academico, es_aprobatoria)
@@ -690,12 +683,6 @@ module.exports = function createClasesRouter(pool) {
       res.status(500).json({ ok: false, error: err.message });
     }
   });
-
-  // ==========================================================================
-  // 3. INSCRIPCIÓN A GRUPO (CON VALIDACIÓN DE CUPO Y SERIACIÓN) Y KÁRDEX
-  // ==========================================================================
-
-
 
   return router;
 };

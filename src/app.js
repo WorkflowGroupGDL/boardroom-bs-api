@@ -2,58 +2,73 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
+const pool = require('./db'); // ajusta la ruta a tu módulo de conexión PostgreSQL
 const apiKeyAuth = require('./middleware/apiKey');
-const hubspotRoutes = require('./routes/hubspot.routes');
-const academicoRoutes = require('./routes/academico.routes');
-const expedienteRoutes = require('./routes/expediente.routes');
-const finanzasRoutes = require('./routes/finanzas.routes');
-const alianzasRoutes = require('./routes/alianzas.routes');
-const archivosRoutes = require('./routes/archivos.routes');
-const clasesRoutes = require('./routes/clases.routes');
-const registroAlumnoRoutes = require('./routes/registroAlumno.routes');
-const alianzasWebhookRoutes = require('./services/alianzasWebhooks.routes');
-const hubspotRegistroRoutes = require('./routes/hubspotregistro.routes');
-const evaluacionRoutes = require('./routes/evaluacion.routes');
-const cierreRoutes = require('./routes/cierre.routes');
-const constanciasRoutes = require('./routes/constancias.routes');
-const personasRoutes = require('./routes/personas.routes');
-const operacion_ceRoutes = require('./routes/operacion_ce.routes');
-const usuariosRoutes = require('./routes/usuarios.routes');
-const titulacionRoutes = require('./routes/titulacion.routes');
-const avisosRoutes = require('./routes/avisos.routes');
+
+const createHubspotRouter = require('./routes/hubspot.routes');
+const createAcademicoRouter = require('./routes/academico.routes');
+const createExpedienteRouter = require('./routes/expediente.routes');
+const createFinanzasRouter = require('./routes/finanzas.routes');
+const createAlianzasRouter = require('./routes/alianzas.routes');
+const createArchivosRouter = require('./routes/archivos.routes');
+const createClasesRouter = require('./routes/clases.routes');
+const createRegistroAlumnoRouter = require('./routes/registroAlumno.routes');
+const createAlianzasWebhookRouter = require('./services/alianzasWebhooks.routes');
+const createHubspotRegistroRouter = require('./routes/hubspotregistro.routes');
+const createEvaluacionRouter = require('./routes/evaluacion.routes');
+const createCierreRouter = require('./routes/cierre.routes');
+const createConstanciasRouter = require('./routes/constancias.routes');
+const createPersonasRouter = require('./routes/personas.routes');
+const createOperacionCeRouter = require('./routes/operacion_ce.routes');
+const createUsuariosRouter = require('./routes/usuarios.routes');
+const createTitulacionRouter = require('./routes/titulacion.routes');
+const createAvisosRouter = require('./routes/avisos.routes');
 
 const app = express();
 const PORT = process.env.PORT || 4001;
 
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
 // Healthcheck público del servicio independiente
-app.get('/health', (req, res) => {
+app.get('/health', (_req, res) => {
   res.json({ ok: true, servicio: 'api-escuela-negocios-rvoe', estado: 'activo' });
 });
 
 // Protección por API Key para las rutas operativas
 app.use('/api', apiKeyAuth);
 
-app.use('/api/hubspot', hubspotRoutes);
-app.use('/api/academico', academicoRoutes);
-app.use('/api/expediente', expedienteRoutes);
-app.use('/api/finanzas', finanzasRoutes);
-app.use('/api/alianzas', alianzasRoutes);
-app.use('/api/archivos', archivosRoutes);
-app.use('/api/clases', clasesRoutes);
-app.use('/api/registro-alumno', registroAlumnoRoutes);
-app.use('/api/alianzas/webhooks', alianzasWebhookRoutes);
-app.use('/api/hubspot/registro', hubspotRegistroRoutes);
-app.use('/api/evaluacion', evaluacionRoutes);
-app.use('/api/cierre', cierreRoutes);
-app.use('/api/constancias', constanciasRoutes);
-app.use('/api/personas', personasRoutes);
-app.use('/api/operacion-ce', operacion_ceRoutes);
-app.use('/api/usuarios', usuariosRoutes);
-app.use('/api/titulacion', titulacionRoutes);
-app.use('/api/avisos', avisosRoutes);
+// Subrutas específicas antes de prefijos generales
+app.use('/api/alianzas/webhooks', createAlianzasWebhookRouter(pool));
+app.use('/api/hubspot/registro', createHubspotRegistroRouter(pool));
+
+app.use('/api/hubspot', createHubspotRouter(pool));
+app.use('/api/academico', createAcademicoRouter(pool));
+app.use('/api/expediente', createExpedienteRouter(pool));
+app.use('/api/finanzas', createFinanzasRouter(pool));
+app.use('/api/alianzas', createAlianzasRouter(pool));
+app.use('/api/archivos', createArchivosRouter(pool));
+app.use('/api/clases', createClasesRouter(pool));
+app.use('/api/registro-alumno', createRegistroAlumnoRouter(pool));
+app.use('/api/evaluacion', createEvaluacionRouter(pool));
+app.use('/api/cierre', createCierreRouter(pool));
+app.use('/api/constancias', createConstanciasRouter(pool));
+app.use('/api/personas', createPersonasRouter(pool));
+app.use('/api/operacion-ce', createOperacionCeRouter(pool));
+app.use('/api/usuarios', createUsuariosRouter(pool));
+app.use('/api/titulacion', createTitulacionRouter(pool));
+app.use('/api/avisos', createAvisosRouter(pool));
+
+// Manejo centralizado de errores JSON o inesperados
+app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ ok: false, error: 'JSON inválido en el cuerpo de la petición' });
+  }
+  console.error('Error no controlado en app:', err);
+  return res.status(500).json({ ok: false, error: err?.message || 'Error interno del servidor' });
+});
+
 app.listen(PORT, () => {
   console.log(`API independiente de Escuela de Negocios corriendo en http://localhost:${PORT}`);
 });

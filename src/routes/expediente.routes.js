@@ -40,7 +40,7 @@ module.exports = function createExpedienteRouter(pool) {
         `INSERT INTO public.expediente_alumno (inscripcion_id, tipo_documento_id, estatus)
          SELECT $1::uuid, cd.tipo_documento_id, 'pendiente'
          FROM public.catalogo_documentos_sep cd
-         WHERE cd.obligatorio = TRUE
+         WHERE COALESCE(cd.obligatorio, TRUE) = TRUE
          ON CONFLICT (inscripcion_id, tipo_documento_id) DO NOTHING`,
         [req.params.inscripcionId]
       );
@@ -60,28 +60,40 @@ module.exports = function createExpedienteRouter(pool) {
       cotejado_fisicamente = null,
       validado_por = null,
       comentarios_rechazo = null,
-    } = req.body;
+    } = req.body || {};
+
+    const estatusLimpio = estatus && String(estatus).trim() ? String(estatus).trim() : null;
+    const urlLimpia = archivo_digital_url && String(archivo_digital_url).trim()
+      ? String(archivo_digital_url).trim()
+      : null;
 
     try {
       const { rows } = await pool.query(
         `UPDATE public.expediente_alumno
          SET
-           estatus = COALESCE(NULLIF($1, ''), estatus),
+           estatus = COALESCE($1, estatus),
            archivo_digital_url = COALESCE($2, archivo_digital_url),
            cotejado_fisicamente = COALESCE($3::boolean, cotejado_fisicamente),
-           fecha_recepcion = COALESCE(fecha_recepcion, CURRENT_DATE),
-           fecha_validacion = CASE WHEN $1 = 'validado' THEN CURRENT_DATE ELSE fecha_validacion END,
+           fecha_recepcion = CASE
+             WHEN fecha_recepcion IS NOT NULL THEN fecha_recepcion
+             WHEN $2 IS NOT NULL OR $1 IN ('recibido', 'en_revision', 'validado') THEN CURRENT_DATE
+             ELSE fecha_recepcion
+           END,
+           fecha_validacion = CASE
+             WHEN $1 = 'validado' THEN COALESCE(fecha_validacion, CURRENT_DATE)
+             ELSE fecha_validacion
+           END,
            validado_por = COALESCE($4, validado_por),
-           comentarios_rechazo = $5,
+           comentarios_rechazo = COALESCE($5, comentarios_rechazo),
            updated_at = NOW()
          WHERE expediente_id = $6::uuid
          RETURNING *`,
         [
-          estatus || null,
-          archivo_digital_url,
+          estatusLimpio,
+          urlLimpia,
           typeof cotejado_fisicamente === 'boolean' ? cotejado_fisicamente : null,
-          validado_por,
-          comentarios_rechazo,
+          validado_por || null,
+          comentarios_rechazo !== undefined ? comentarios_rechazo : null,
           req.params.expedienteId
         ]
       );

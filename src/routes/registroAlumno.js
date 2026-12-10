@@ -134,7 +134,7 @@ async function enviarAHubSpot({
   }
 
   return {
-    contactId: contactId || 'sin_contacto',
+    contactId: contactId || null,
     dealId,
     stage,
     inscripcionId,
@@ -163,7 +163,7 @@ module.exports = (pool) => {
       institucion_procedencia,
       empresa_actual,
       puesto_actual
-    } = req.body;
+    } = req.body || {};
 
     const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
@@ -181,7 +181,7 @@ module.exports = (pool) => {
       });
     }
 
-    const cleanEmail = email.trim().toLowerCase();
+    const cleanEmail = String(email).trim().toLowerCase();
     const passwordHash =
       typeof password === 'string' && password.length > 0
         ? await bcrypt.hash(password, 10)
@@ -192,10 +192,9 @@ module.exports = (pool) => {
     try {
       await client.query('BEGIN');
 
-      // Validar que existan plan y ciclo en catálogo
       const [planCheck, cicloCheck] = await Promise.all([
-        client.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1', [planIdNum]),
-        client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1', [cicloIdNum])
+        client.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1::int', [planIdNum]),
+        client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int', [cicloIdNum])
       ]);
 
       if (planCheck.rowCount === 0) {
@@ -210,7 +209,7 @@ module.exports = (pool) => {
 
       // 1. Persona
       const personaBuscada = await client.query(
-        `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = LOWER($1) LIMIT 1`,
+        `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
         [cleanEmail]
       );
 
@@ -227,15 +226,15 @@ module.exports = (pool) => {
                estado_residencia = COALESCE(NULLIF($6, ''), estado_residencia),
                ciudad_residencia = COALESCE(NULLIF($7, ''), ciudad_residencia),
                updated_at = NOW()
-           WHERE persona_id = $8`,
+           WHERE persona_id = $8::uuid`,
           [
-            nombre || '',
-            apellido_paterno || '',
-            apellido_materno || '',
-            telefono || '',
-            pais || '',
-            estado || '',
-            ciudad || '',
+            nombre ? String(nombre).trim() : '',
+            apellido_paterno ? String(apellido_paterno).trim() : '',
+            apellido_materno ? String(apellido_materno).trim() : '',
+            telefono ? String(telefono).trim() : '',
+            pais ? String(pais).trim() : '',
+            estado ? String(estado).trim() : '',
+            ciudad ? String(ciudad).trim() : '',
             personaId
           ]
         );
@@ -248,14 +247,14 @@ module.exports = (pool) => {
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            RETURNING persona_id`,
           [
-            nombre || '',
-            apellido_paterno || '',
-            apellido_materno || '',
+            nombre ? String(nombre).trim() : '',
+            apellido_paterno ? String(apellido_paterno).trim() : '',
+            apellido_materno ? String(apellido_materno).trim() : null,
             cleanEmail,
-            telefono || null,
-            pais || null,
-            estado || null,
-            ciudad || null
+            telefono ? String(telefono).trim() : null,
+            pais ? String(pais).trim() : null,
+            estado ? String(estado).trim() : null,
+            ciudad ? String(ciudad).trim() : null
           ]
         );
         personaId = personaNueva.rows[0].persona_id;
@@ -263,7 +262,7 @@ module.exports = (pool) => {
 
       // 2. Alumno
       const alumnoBuscado = await client.query(
-        `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1 LIMIT 1`,
+        `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
         [personaId]
       );
 
@@ -272,6 +271,22 @@ module.exports = (pool) => {
       if (alumnoBuscado.rows.length > 0) {
         alumnoId = alumnoBuscado.rows[0].alumno_id;
         matricula = alumnoBuscado.rows[0].matricula;
+        await client.query(
+          `UPDATE public.alumnos
+           SET grado_academico_previo = COALESCE(NULLIF($1, ''), grado_academico_previo),
+               institucion_procedencia = COALESCE(NULLIF($2, ''), institucion_procedencia),
+               empresa_actual = COALESCE(NULLIF($3, ''), empresa_actual),
+               puesto_actual = COALESCE(NULLIF($4, ''), puesto_actual),
+               updated_at = NOW()
+           WHERE alumno_id = $5::uuid`,
+          [
+            grado_academico_previo ? String(grado_academico_previo).trim() : '',
+            institucion_procedencia ? String(institucion_procedencia).trim() : '',
+            empresa_actual ? String(empresa_actual).trim() : '',
+            puesto_actual ? String(puesto_actual).trim() : '',
+            alumnoId
+          ]
+        );
       } else {
         matricula = `BBS-${Date.now().toString().slice(-6)}`;
         const alumnoNuevo = await client.query(
@@ -279,15 +294,15 @@ module.exports = (pool) => {
              persona_id, matricula, grado_academico_previo,
              institucion_procedencia, empresa_actual, puesto_actual, estatus_general
            )
-           VALUES ($1, $2, $3, $4, $5, $6, 'activo')
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo')
            RETURNING alumno_id, matricula`,
           [
             personaId,
             matricula,
-            grado_academico_previo || null,
-            institucion_procedencia || null,
-            empresa_actual || null,
-            puesto_actual || null
+            grado_academico_previo ? String(grado_academico_previo).trim() : null,
+            institucion_procedencia ? String(institucion_procedencia).trim() : null,
+            empresa_actual ? String(empresa_actual).trim() : null,
+            puesto_actual ? String(puesto_actual).trim() : null
           ]
         );
         alumnoId = alumnoNuevo.rows[0].alumno_id;
@@ -299,46 +314,49 @@ module.exports = (pool) => {
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion
          )
-         VALUES ($1, $2, $3, $4, CURRENT_DATE)
+         VALUES ($1::uuid, $2::int, $3::int, $4, CURRENT_DATE)
          ON CONFLICT (alumno_id, plan_id) DO UPDATE
          SET ciclo_ingreso_id = EXCLUDED.ciclo_ingreso_id,
              generacion = COALESCE(NULLIF(EXCLUDED.generacion, ''), public.inscripciones_programa.generacion),
-             fecha_inscripcion = CURRENT_DATE
+             fecha_inscripcion = CURRENT_DATE,
+             updated_at = NOW()
          RETURNING *`,
         [
           alumnoId,
           planIdNum,
           cicloIdNum,
-          generacion || null
+          generacion ? String(generacion).trim() : null
         ]
       );
 
       await client.query('COMMIT');
 
       const inscripcionCreada = inscripcionNueva.rows[0];
-      const apellidoCompleto = [apellido_paterno, apellido_materno].filter(Boolean).join(' ');
+      const apellidoCompleto = [apellido_paterno, apellido_materno].filter(Boolean).join(' ').trim();
 
       try {
         const hsResult = await enviarAHubSpot({
           email: cleanEmail,
-          nombre,
+          nombre: nombre ? String(nombre).trim() : '',
           apellido: apellidoCompleto,
-          telefono,
+          telefono: telefono ? String(telefono).trim() : '',
           passwordHash,
           matricula,
           planId: planIdNum,
-          generacion,
+          generacion: generacion ? String(generacion).trim() : null,
           inscripcionId: inscripcionCreada.inscripcion_id
         });
 
-        await pool.query(
-          `UPDATE public.personas
-           SET hubspot_contact_id = $1,
-               hubspot_last_synced_at = NOW(),
-               updated_at = NOW()
-           WHERE persona_id = $2`,
-          [String(hsResult.contactId), personaId]
-        );
+        if (hsResult.contactId) {
+          await pool.query(
+            `UPDATE public.personas
+             SET hubspot_contact_id = $1,
+                 hubspot_last_synced_at = NOW(),
+                 updated_at = NOW()
+             WHERE persona_id = $2::uuid`,
+            [String(hsResult.contactId), personaId]
+          );
+        }
 
         if (hsResult.dealId && hsResult.dealId !== 'omitido_sin_scope_deals') {
           await pool.query(
@@ -346,7 +364,7 @@ module.exports = (pool) => {
              SET hubspot_deal_id = $1,
                  hubspot_pipeline_stage = $2,
                  updated_at = NOW()
-             WHERE inscripcion_id = $3`,
+             WHERE inscripcion_id = $3::uuid`,
             [String(hsResult.dealId), hsResult.stage, inscripcionCreada.inscripcion_id]
           );
         }
@@ -358,8 +376,8 @@ module.exports = (pool) => {
            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
           [
             'inscripciones_programa',
-            inscripcionCreada.inscripcion_id,
-            String(hsResult.contactId || hsResult.dealId),
+            String(inscripcionCreada.inscripcion_id),
+            String(hsResult.contactId || hsResult.dealId || 'sin_id'),
             'db_a_hubspot',
             'crear_inscripcion_contacto',
             JSON.stringify({
@@ -377,7 +395,7 @@ module.exports = (pool) => {
           matricula,
           inscripcion: {
             ...inscripcionCreada,
-            hubspot_contact_id: hsResult.contactId,
+            hubspot_contact_id: hsResult.contactId || 'sin_contacto',
             hubspot_deal_id: hsResult.dealId,
             hubspot_pipeline_stage: hsResult.stage
           }
@@ -392,7 +410,7 @@ module.exports = (pool) => {
            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)`,
           [
             'inscripciones_programa',
-            inscripcionCreada.inscripcion_id,
+            String(inscripcionCreada.inscripcion_id),
             'sin_id',
             'db_a_hubspot',
             'crear_inscripcion_contacto',

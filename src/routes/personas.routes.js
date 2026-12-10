@@ -9,6 +9,16 @@ module.exports = function createPersonasRouter(pool) {
     return `${prefijo}${anio}${aleatorio}`;
   }
 
+  async function inicializarExpedienteAlumno(client, inscripcionId) {
+    await client.query(
+      `INSERT INTO public.expediente_alumno (inscripcion_id, tipo_documento_id, estatus)
+       SELECT $1::uuid, cat.tipo_documento_id, 'pendiente'
+       FROM public.catalogo_documentos_sep cat
+       ON CONFLICT (inscripcion_id, tipo_documento_id) DO NOTHING`,
+      [inscripcionId]
+    );
+  }
+
   // ==========================================================================
   // 1. DIRECTORIO GENERAL DE PERSONAS (BÚSQUEDA, ALTA Y EDICIÓN)
   // ==========================================================================
@@ -28,7 +38,7 @@ module.exports = function createPersonasRouter(pool) {
         OR COALESCE(p.apellido_materno, '') ILIKE $${idx}
         OR p.email_personal ILIKE $${idx}
         OR COALESCE(p.telefono_movil, '') ILIKE $${idx}
-        OR COALESCE(p.empresa_actual, '') ILIKE $${idx}
+        OR COALESCE(a.empresa_actual, '') ILIKE $${idx}
         OR COALESCE(a.matricula, '') ILIKE $${idx}
       )`);
     }
@@ -46,11 +56,13 @@ module.exports = function createPersonasRouter(pool) {
     try {
       const { rows } = await pool.query(
         `SELECT p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno,
-                p.email_personal, p.telefono_movil, p.curp, p.rfc,
-                p.grado_academico_previo, p.institucion_procedencia,
-                p.empresa_actual, p.puesto_actual, p.fuente_origen,
+                p.email_personal, p.telefono_movil, p.curp,
+                p.pais_residencia, p.estado_residencia, p.ciudad_residencia,
+                p.fuente_origen, p.hubspot_contact_id,
                 p.created_at, p.updated_at,
                 a.alumno_id, a.matricula, a.estatus_general AS estatus_alumno,
+                a.grado_academico_previo, a.institucion_procedencia,
+                a.empresa_actual, a.puesto_actual,
                 d.docente_id, d.numero_empleado, d.estatus AS estatus_docente
          FROM public.personas p
          LEFT JOIN public.alumnos a ON a.persona_id = p.persona_id
@@ -74,7 +86,9 @@ module.exports = function createPersonasRouter(pool) {
       email_personal,
       telefono_movil = null,
       curp = null,
-      rfc = null,
+      pais_residencia = null,
+      estado_residencia = null,
+      ciudad_residencia = null,
       grado_academico_previo = null,
       institucion_procedencia = null,
       empresa_actual = null,
@@ -91,29 +105,34 @@ module.exports = function createPersonasRouter(pool) {
 
     const cleanEmail = String(email_personal).trim().toLowerCase();
 
+    const client = await pool.connect();
     try {
-      const existente = await pool.query(
+      await client.query('BEGIN');
+
+      const existente = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
         [cleanEmail]
       );
 
+      let personaRow;
+      let actualizada = false;
+
       if (existente.rows.length) {
+        actualizada = true;
         const personaId = existente.rows[0].persona_id;
-        const { rows } = await pool.query(
+        const { rows } = await client.query(
           `UPDATE public.personas
            SET nombre = COALESCE(NULLIF($1, ''), nombre),
                apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
                apellido_materno = COALESCE($3, apellido_materno),
                telefono_movil = COALESCE($4, telefono_movil),
                curp = COALESCE($5, curp),
-               rfc = COALESCE($6, rfc),
-               grado_academico_previo = COALESCE($7, grado_academico_previo),
-               institucion_procedencia = COALESCE($8, institucion_procedencia),
-               empresa_actual = COALESCE($9, empresa_actual),
-               puesto_actual = COALESCE($10, puesto_actual),
-               fuente_origen = COALESCE($11, fuente_origen),
+               pais_residencia = COALESCE($6, pais_residencia),
+               estado_residencia = COALESCE($7, estado_residencia),
+               ciudad_residencia = COALESCE($8, ciudad_residencia),
+               fuente_origen = COALESCE($9, fuente_origen),
                updated_at = NOW()
-           WHERE persona_id = $12::uuid
+           WHERE persona_id = $10::uuid
            RETURNING *`,
           [
             String(nombre).trim(),
@@ -121,44 +140,73 @@ module.exports = function createPersonasRouter(pool) {
             apellido_materno || null,
             telefono_movil || null,
             curp ? String(curp).trim().toUpperCase() : null,
-            rfc ? String(rfc).trim().toUpperCase() : null,
-            grado_academico_previo || null,
-            institucion_procedencia || null,
-            empresa_actual || null,
-            puesto_actual || null,
+            pais_residencia || null,
+            estado_residencia || null,
+            ciudad_residencia || null,
             fuente_origen || null,
             personaId
           ]
         );
-        return res.status(200).json({ ok: true, actualizada: true, data: rows[0] });
+        personaRow = rows[0];
+      } else {
+        const { rows } = await client.query(
+          `INSERT INTO public.personas
+             (nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
+              curp, pais_residencia, estado_residencia, ciudad_residencia, fuente_origen)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           RETURNING *`,
+          [
+            String(nombre).trim(),
+            String(apellido_paterno).trim(),
+            apellido_materno || null,
+            cleanEmail,
+            telefono_movil || null,
+            curp ? String(curp).trim().toUpperCase() : null,
+            pais_residencia || null,
+            estado_residencia || null,
+            ciudad_residencia || null,
+            fuente_origen || 'Administracion Escolar'
+          ]
+        );
+        personaRow = rows[0];
       }
 
-      const { rows } = await pool.query(
-        `INSERT INTO public.personas
-           (nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-            curp, rfc, grado_academico_previo, institucion_procedencia,
-            empresa_actual, puesto_actual, fuente_origen)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         RETURNING *`,
-        [
-          String(nombre).trim(),
-          String(apellido_paterno).trim(),
-          apellido_materno || null,
-          cleanEmail,
-          telefono_movil || null,
-          curp ? String(curp).trim().toUpperCase() : null,
-          rfc ? String(rfc).trim().toUpperCase() : null,
-          grado_academico_previo || null,
-          institucion_procedencia || null,
-          empresa_actual || null,
-          puesto_actual || null,
-          fuente_origen || 'Administracion Escolar'
-        ]
-      );
+      if (
+        grado_academico_previo !== null ||
+        institucion_procedencia !== null ||
+        empresa_actual !== null ||
+        puesto_actual !== null
+      ) {
+        await client.query(
+          `UPDATE public.alumnos
+           SET grado_academico_previo = COALESCE($1, grado_academico_previo),
+               institucion_procedencia = COALESCE($2, institucion_procedencia),
+               empresa_actual = COALESCE($3, empresa_actual),
+               puesto_actual = COALESCE($4, puesto_actual),
+               updated_at = NOW()
+           WHERE persona_id = $5::uuid`,
+          [
+            grado_academico_previo || null,
+            institucion_procedencia || null,
+            empresa_actual || null,
+            puesto_actual || null,
+            personaRow.persona_id
+          ]
+        );
+      }
 
-      res.status(201).json({ ok: true, creada: true, data: rows[0] });
+      await client.query('COMMIT');
+      return res.status(actualizada ? 200 : 201).json({
+        ok: true,
+        actualizada,
+        creada: !actualizada,
+        data: personaRow
+      });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
     }
   });
 
@@ -172,7 +220,9 @@ module.exports = function createPersonasRouter(pool) {
       email_personal,
       telefono_movil,
       curp,
-      rfc,
+      pais_residencia,
+      estado_residencia,
+      ciudad_residencia,
       grado_academico_previo,
       institucion_procedencia,
       empresa_actual,
@@ -180,8 +230,11 @@ module.exports = function createPersonasRouter(pool) {
       fuente_origen
     } = req.body || {};
 
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
+      await client.query('BEGIN');
+
+      const { rows } = await client.query(
         `UPDATE public.personas
          SET nombre = COALESCE(NULLIF($1, ''), nombre),
              apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
@@ -189,14 +242,12 @@ module.exports = function createPersonasRouter(pool) {
              email_personal = COALESCE(NULLIF($4, ''), email_personal),
              telefono_movil = COALESCE($5, telefono_movil),
              curp = COALESCE($6, curp),
-             rfc = COALESCE($7, rfc),
-             grado_academico_previo = COALESCE($8, grado_academico_previo),
-             institucion_procedencia = COALESCE($9, institucion_procedencia),
-             empresa_actual = COALESCE($10, empresa_actual),
-             puesto_actual = COALESCE($11, puesto_actual),
-             fuente_origen = COALESCE($12, fuente_origen),
+             pais_residencia = COALESCE($7, pais_residencia),
+             estado_residencia = COALESCE($8, estado_residencia),
+             ciudad_residencia = COALESCE($9, ciudad_residencia),
+             fuente_origen = COALESCE($10, fuente_origen),
              updated_at = NOW()
-         WHERE persona_id = $13::uuid
+         WHERE persona_id = $11::uuid
          RETURNING *`,
         [
           nombre != null ? String(nombre).trim() : null,
@@ -205,23 +256,50 @@ module.exports = function createPersonasRouter(pool) {
           email_personal ? String(email_personal).trim().toLowerCase() : null,
           telefono_movil ?? null,
           curp !== undefined ? (curp ? String(curp).trim().toUpperCase() : null) : null,
-          rfc !== undefined ? (rfc ? String(rfc).trim().toUpperCase() : null) : null,
-          grado_academico_previo ?? null,
-          institucion_procedencia ?? null,
-          empresa_actual ?? null,
-          puesto_actual ?? null,
+          pais_residencia ?? null,
+          estado_residencia ?? null,
+          ciudad_residencia ?? null,
           fuente_origen ?? null,
           personaId
         ]
       );
 
       if (!rows.length) {
+        await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
       }
 
-      res.json({ ok: true, data: rows[0] });
+      if (
+        grado_academico_previo !== undefined ||
+        institucion_procedencia !== undefined ||
+        empresa_actual !== undefined ||
+        puesto_actual !== undefined
+      ) {
+        await client.query(
+          `UPDATE public.alumnos
+           SET grado_academico_previo = COALESCE($1, grado_academico_previo),
+               institucion_procedencia = COALESCE($2, institucion_procedencia),
+               empresa_actual = COALESCE($3, empresa_actual),
+               puesto_actual = COALESCE($4, puesto_actual),
+               updated_at = NOW()
+           WHERE persona_id = $5::uuid`,
+          [
+            grado_academico_previo ?? null,
+            institucion_procedencia ?? null,
+            empresa_actual ?? null,
+            puesto_actual ?? null,
+            personaId
+          ]
+        );
+      }
+
+      await client.query('COMMIT');
+      return res.json({ ok: true, data: rows[0] });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
     }
   });
 
@@ -230,8 +308,6 @@ module.exports = function createPersonasRouter(pool) {
   // ==========================================================================
 
   // POST /api/personas/matricular
-  // Convierte una persona existente (o crea una nueva) en alumno y opcionalmente
-  // la inscribe a un plan de estudios e inicializa su expediente documental SEP.
   router.post('/matricular', async (req, res) => {
     const {
       persona_id = null,
@@ -241,6 +317,8 @@ module.exports = function createPersonasRouter(pool) {
       email_personal = null,
       telefono_movil = null,
       curp = null,
+      grado_academico_previo = null,
+      institucion_procedencia = null,
       empresa_actual = null,
       puesto_actual = null,
       matricula = null,
@@ -282,18 +360,14 @@ module.exports = function createPersonasRouter(pool) {
                  apellido_materno = COALESCE($3, apellido_materno),
                  telefono_movil = COALESCE($4, telefono_movil),
                  curp = COALESCE($5, curp),
-                 empresa_actual = COALESCE($6, empresa_actual),
-                 puesto_actual = COALESCE($7, puesto_actual),
                  updated_at = NOW()
-             WHERE persona_id = $8::uuid`,
+             WHERE persona_id = $6::uuid`,
             [
               String(nombre).trim(),
               String(apellido_paterno).trim(),
               apellido_materno || null,
               telefono_movil || null,
               curp ? String(curp).trim().toUpperCase() : null,
-              empresa_actual || null,
-              puesto_actual || null,
               resolvedPersonaId
             ]
           );
@@ -301,8 +375,8 @@ module.exports = function createPersonasRouter(pool) {
           const nuevaPer = await client.query(
             `INSERT INTO public.personas
                (nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-                curp, empresa_actual, puesto_actual, fuente_origen)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Admisiones')
+                curp, fuente_origen)
+             VALUES ($1, $2, $3, $4, $5, $6, 'Admisiones')
              RETURNING persona_id`,
             [
               String(nombre).trim(),
@@ -310,9 +384,7 @@ module.exports = function createPersonasRouter(pool) {
               apellido_materno || null,
               cleanEmail,
               telefono_movil || null,
-              curp ? String(curp).trim().toUpperCase() : null,
-              empresa_actual || null,
-              puesto_actual || null
+              curp ? String(curp).trim().toUpperCase() : null
             ]
           );
           resolvedPersonaId = nuevaPer.rows[0].persona_id;
@@ -324,14 +396,28 @@ module.exports = function createPersonasRouter(pool) {
         : generarMatricula('BBS');
 
       const alumnoRes = await client.query(
-        `INSERT INTO public.alumnos (persona_id, matricula, estatus_general)
-         VALUES ($1::uuid, $2, $3)
+        `INSERT INTO public.alumnos
+           (persona_id, matricula, grado_academico_previo, institucion_procedencia,
+            empresa_actual, puesto_actual, estatus_general)
+         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)
          ON CONFLICT (persona_id) DO UPDATE
          SET matricula = COALESCE(NULLIF(EXCLUDED.matricula, ''), public.alumnos.matricula),
+             grado_academico_previo = COALESCE(EXCLUDED.grado_academico_previo, public.alumnos.grado_academico_previo),
+             institucion_procedencia = COALESCE(EXCLUDED.institucion_procedencia, public.alumnos.institucion_procedencia),
+             empresa_actual = COALESCE(EXCLUDED.empresa_actual, public.alumnos.empresa_actual),
+             puesto_actual = COALESCE(EXCLUDED.puesto_actual, public.alumnos.puesto_actual),
              estatus_general = COALESCE(NULLIF(EXCLUDED.estatus_general, ''), public.alumnos.estatus_general),
              updated_at = NOW()
          RETURNING *`,
-        [resolvedPersonaId, matriculaFinal, estatus_general || 'activo']
+        [
+          resolvedPersonaId,
+          matriculaFinal,
+          grado_academico_previo || null,
+          institucion_procedencia || null,
+          empresa_actual || null,
+          puesto_actual || null,
+          estatus_general || 'activo'
+        ]
       );
 
       const alumno = alumnoRes.rows[0];
@@ -342,6 +428,11 @@ module.exports = function createPersonasRouter(pool) {
           `INSERT INTO public.inscripciones_programa
              (alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus)
            VALUES ($1::uuid, $2::int, $3::int, $4, $5)
+           ON CONFLICT (alumno_id, plan_id) DO UPDATE
+           SET ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
+               generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
+               estatus = COALESCE(NULLIF(EXCLUDED.estatus, ''), public.inscripciones_programa.estatus),
+               updated_at = NOW()
            RETURNING *`,
           [
             alumno.alumno_id,
@@ -354,23 +445,12 @@ module.exports = function createPersonasRouter(pool) {
         inscripcion = inscRes.rows[0];
 
         if (inicializar_expediente) {
-          try {
-            await client.query(
-              `INSERT INTO public.expediente_documental_sep (inscripcion_id, documento_id, estatus)
-               SELECT $1::uuid, cat.documento_id, 'pendiente'
-               FROM public.catalogo_documentos_sep cat
-               WHERE COALESCE(cat.activo, TRUE) = TRUE
-               ON CONFLICT (inscripcion_id, documento_id) DO NOTHING`,
-              [inscripcion.inscripcion_id]
-            );
-          } catch (_) {
-            // Si el catálogo aún no tiene registros o el nombre de tabla difiere, no interrumpe la matrícula
-          }
+          await inicializarExpedienteAlumno(client, inscripcion.inscripcion_id);
         }
       }
 
       await client.query('COMMIT');
-      res.status(201).json({
+      return res.status(201).json({
         ok: true,
         data: {
           persona_id: resolvedPersonaId,
@@ -380,7 +460,7 @@ module.exports = function createPersonasRouter(pool) {
       });
     } catch (err) {
       await client.query('ROLLBACK');
-      res.status(500).json({ ok: false, error: err.message });
+      return res.status(500).json({ ok: false, error: err.message });
     } finally {
       client.release();
     }
@@ -416,6 +496,11 @@ module.exports = function createPersonasRouter(pool) {
         `INSERT INTO public.inscripciones_programa
            (alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus)
          VALUES ($1::uuid, $2::int, $3::int, $4, $5)
+         ON CONFLICT (alumno_id, plan_id) DO UPDATE
+         SET ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
+             generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
+             estatus = COALESCE(NULLIF(EXCLUDED.estatus, ''), public.inscripciones_programa.estatus),
+             updated_at = NOW()
          RETURNING *`,
         [
           alumno_id,
@@ -429,23 +514,14 @@ module.exports = function createPersonasRouter(pool) {
       const inscripcion = rows[0];
 
       if (inicializar_expediente) {
-        try {
-          await client.query(
-            `INSERT INTO public.expediente_documental_sep (inscripcion_id, documento_id, estatus)
-             SELECT $1::uuid, cat.documento_id, 'pendiente'
-             FROM public.catalogo_documentos_sep cat
-             WHERE COALESCE(cat.activo, TRUE) = TRUE
-             ON CONFLICT (inscripcion_id, documento_id) DO NOTHING`,
-            [inscripcion.inscripcion_id]
-          );
-        } catch (_) {}
+        await inicializarExpedienteAlumno(client, inscripcion.inscripcion_id);
       }
 
       await client.query('COMMIT');
-      res.status(201).json({ ok: true, data: inscripcion });
+      return res.status(201).json({ ok: true, data: inscripcion });
     } catch (err) {
       await client.query('ROLLBACK');
-      res.status(500).json({ ok: false, error: err.message });
+      return res.status(500).json({ ok: false, error: err.message });
     } finally {
       client.release();
     }

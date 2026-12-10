@@ -88,13 +88,14 @@ module.exports = function createOperacionCeRouter(pool) {
         `SELECT sa.*,
                 gc.clave_grupo,
                 m.nombre_materia,
-                d.nombre AS docente_nombre,
-                d.apellido_paterno AS docente_apellido_paterno,
+                pd.nombre AS docente_nombre,
+                pd.apellido_paterno AS docente_apellido_paterno,
                 (SELECT COUNT(*)::int FROM public.asistencia_alumnos aa WHERE aa.sesion_id = sa.sesion_id) AS total_pase_lista
          FROM public.sesiones_asistencia sa
          JOIN public.grupos_clase gc ON gc.grupo_id = sa.grupo_id
          JOIN public.materias m ON m.materia_id = gc.materia_id
          LEFT JOIN public.docentes d ON d.docente_id = sa.docente_id
+         LEFT JOIN public.personas pd ON pd.persona_id = d.persona_id
          ${where}
          ORDER BY sa.fecha_sesion DESC, sa.created_at DESC`,
         valores

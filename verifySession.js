@@ -2,6 +2,14 @@
 const jwt = require('jsonwebtoken');
 
 function verifySession(req, res, next) {
+  const jwtSecret = String(process.env.JWT_SECRET || '').trim();
+  if (!jwtSecret) {
+    return res.status(500).json({
+      success: false,
+      message: 'Configuración incompleta: JWT_SECRET no definida en el servidor.',
+    });
+  }
+
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -15,7 +23,7 @@ function verifySession(req, res, next) {
   const token = authHeader.slice(7).trim();
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    const decoded = jwt.verify(token, jwtSecret);
 
     if (!decoded || typeof decoded !== 'object' || !decoded.contactId) {
       return res.status(403).json({
@@ -34,10 +42,11 @@ function verifySession(req, res, next) {
     req.user = {
       contactId: String(decoded.contactId).trim(),
       email: decoded.email ? String(decoded.email).trim().toLowerCase() : null,
+      role: decoded.user_role ? String(decoded.user_role).trim().toLowerCase() : null,
     };
 
     return next();
-  } catch (error) {
+  } catch (_error) {
     res.setHeader('WWW-Authenticate', 'Bearer realm="BoardroomSession", error="invalid_token"');
     return res.status(401).json({
       success: false,
