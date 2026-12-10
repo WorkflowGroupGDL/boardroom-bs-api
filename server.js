@@ -1216,6 +1216,9 @@ app.use('/api/usuarios', apiKeyAuth, usuariosRoutes);
 const avisosRoutes = require('./src/routes/avisos.routes')(pool);
 app.use('/api/avisos', apiKeyAuth, avisosRoutes);
 
+const titulacionRoutes = require('./src/routes/titulacion.routes')(pool);
+app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
+
 const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
 app.use('/api', registroAlumnoRoutes);
 

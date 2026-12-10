@@ -7,7 +7,7 @@ module.exports = function createAlianzasRouter(pool) {
   // GET /api/alianzas
   router.get('/', async (req, res) => {
     try {
-      const { rows } = await pool.query(`SELECT * FROM aliados_comerciales ORDER BY created_at DESC`);
+      const { rows } = await pool.query(`SELECT * FROM public.aliados_comerciales ORDER BY created_at DESC`);
       return res.json({ ok: true, data: rows });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -31,7 +31,7 @@ module.exports = function createAlianzasRouter(pool) {
 
     try {
       const { rows } = await pool.query(
-        `INSERT INTO aliados_comerciales (
+        `INSERT INTO public.aliados_comerciales (
           nombre_aliado, codigo_referido, email_contacto, tipo_comision,
           valor_comision, base_calculo, dias_garantia,
           webhook_url, webhook_secret, webhook_activo
@@ -71,7 +71,7 @@ module.exports = function createAlianzasRouter(pool) {
 
     try {
       const { rows } = await pool.query(
-        `UPDATE aliados_comerciales
+        `UPDATE public.aliados_comerciales
          SET webhook_url = $1,
              webhook_secret = COALESCE($2, webhook_secret),
              webhook_activo = $3
@@ -100,12 +100,12 @@ module.exports = function createAlianzasRouter(pool) {
 
     if (estatus_inscripcion) {
       valores.push(estatus_inscripcion);
-      condiciones.push(`ip.estatus = $${valores.length}::estatus_inscripcion`);
+      condiciones.push(`ip.estatus = $${valores.length}`);
     }
 
     if (estatus_comision) {
       valores.push(estatus_comision);
-      condiciones.push(`ca.estatus = $${valores.length}::estatus_comision`);
+      condiciones.push(`ca.estatus_comision = $${valores.length}`);
     }
 
     const whereClause = `WHERE ${condiciones.join(' AND ')}`;
@@ -117,56 +117,62 @@ module.exports = function createAlianzasRouter(pool) {
            ar.aliado_id,
            ac.nombre_aliado,
            ac.codigo_referido,
-           ar.codigo_capturado,
-           ar.fecha_clic,
-           ar.fecha_registro,
-           ar.es_ultima_atribucion,
+           ar.prospecto_id,
+           ar.alumno_id,
+           ar.correo_prospecto,
+           ar.nombre_prospecto,
+           ar.programa_codigo,
+           ar.estatus_atribucion,
+           ar.atribuido_at,
+           ar.created_at,
+           a.matricula,
+           a.estatus_general,
            p.persona_id,
            p.nombre,
            p.apellido_paterno,
            p.apellido_materno,
-           a.alumno_id,
-           a.matricula,
+           p.email_personal,
            ip.inscripcion_id,
            ip.estatus AS estatus_inscripcion,
            ip.generacion,
            ip.fecha_inscripcion,
-           COALESCE(SUM(pg.monto) FILTER (WHERE pg.estatus_pago = 'confirmado'), 0)::NUMERIC(12,2) AS total_pagado_confirmado,
-           COUNT(pg.pago_id) FILTER (WHERE pg.estatus_pago = 'confirmado')::INT AS pagos_confirmados,
+           COALESCE(SUM(pg.monto_pagado) FILTER (WHERE pg.estatus = 'aplicado'), 0)::NUMERIC(12,2) AS total_pagado_aplicado,
+           COUNT(pg.pago_id) FILTER (WHERE pg.estatus = 'aplicado')::INT AS pagos_aplicados,
            ca.comision_id,
-           ca.estatus AS estatus_comision,
-           ca.monto_base_comision,
-           ca.tarifa_aplicada,
+           ca.estatus_comision,
+           ca.monto_base,
+           ca.porcentaje_comision,
            ca.monto_comision,
-           ca.fecha_disponible_cobro,
+           ca.fecha_disponible,
+           ca.fecha_aprobacion,
            ca.fecha_liquidacion,
-           ca.referencia_liquidacion
-         FROM atribuciones_referido ar
-         JOIN aliados_comerciales ac ON ac.aliado_id = ar.aliado_id
-         JOIN personas p ON p.persona_id = ar.persona_id
-         LEFT JOIN alumnos a ON a.persona_id = p.persona_id
-         LEFT JOIN inscripciones_programa ip
-           ON ip.inscripcion_id = COALESCE(ar.inscripcion_id, (
+           ca.liquidacion_id
+         FROM public.atribuciones_referido ar
+         JOIN public.aliados_comerciales ac ON ac.aliado_id = ar.aliado_id
+         LEFT JOIN public.alumnos a ON a.alumno_id = ar.alumno_id
+         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+         LEFT JOIN public.inscripciones_programa ip
+           ON ip.inscripcion_id = (
              SELECT ip2.inscripcion_id
-             FROM inscripciones_programa ip2
-             WHERE ip2.alumno_id = a.alumno_id
+             FROM public.inscripciones_programa ip2
+             WHERE ip2.alumno_id = ar.alumno_id
              ORDER BY ip2.created_at DESC
              LIMIT 1
-           ))
-         LEFT JOIN pagos pg ON pg.inscripcion_id = ip.inscripcion_id
-         LEFT JOIN comisiones_aliados ca
-           ON ca.atribucion_id = ar.atribucion_id
-           AND (ca.inscripcion_id = ip.inscripcion_id OR ip.inscripcion_id IS NULL)
+           )
+         LEFT JOIN public.pagos_alumnos pg ON pg.inscripcion_id = ip.inscripcion_id
+         LEFT JOIN public.comisiones_aliados ca ON ca.atribucion_id = ar.atribucion_id
          ${whereClause}
          GROUP BY
            ar.atribucion_id, ar.aliado_id, ac.nombre_aliado, ac.codigo_referido,
-           ar.codigo_capturado, ar.fecha_clic, ar.fecha_registro, ar.es_ultima_atribucion,
-           p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno,
-           a.alumno_id, a.matricula,
+           ar.prospecto_id, ar.alumno_id, ar.correo_prospecto, ar.nombre_prospecto,
+           ar.programa_codigo, ar.estatus_atribucion, ar.atribuido_at, ar.created_at,
+           a.matricula, a.estatus_general,
+           p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno, p.email_personal,
            ip.inscripcion_id, ip.estatus, ip.generacion, ip.fecha_inscripcion,
-           ca.comision_id, ca.estatus, ca.monto_base_comision, ca.tarifa_aplicada,
-           ca.monto_comision, ca.fecha_disponible_cobro, ca.fecha_liquidacion, ca.referencia_liquidacion
-         ORDER BY ar.fecha_registro DESC`,
+           ca.comision_id, ca.estatus_comision, ca.monto_base, ca.porcentaje_comision,
+           ca.monto_comision, ca.fecha_disponible, ca.fecha_aprobacion,
+           ca.fecha_liquidacion, ca.liquidacion_id
+         ORDER BY ar.created_at DESC`,
         valores
       );
 
@@ -188,7 +194,7 @@ module.exports = function createAlianzasRouter(pool) {
     }
     if (estatus) {
       valores.push(estatus);
-      condiciones.push(`ca.estatus = $${valores.length}::estatus_comision`);
+      condiciones.push(`ca.estatus_comision = $${valores.length}`);
     }
 
     const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
@@ -199,16 +205,19 @@ module.exports = function createAlianzasRouter(pool) {
            ca.*,
            ac.nombre_aliado,
            ac.codigo_referido,
+           ar.alumno_id,
+           ar.prospecto_id,
+           ar.correo_prospecto,
+           ar.nombre_prospecto,
            p.nombre,
            p.apellido_paterno,
-           a.matricula,
-           pg.referencia_transaccion_externa
-         FROM comisiones_aliados ca
-         JOIN aliados_comerciales ac ON ac.aliado_id = ca.aliado_id
-         JOIN inscripciones_programa ip ON ip.inscripcion_id = ca.inscripcion_id
-         JOIN alumnos a ON a.alumno_id = ip.alumno_id
-         JOIN personas p ON p.persona_id = a.persona_id
-         JOIN pagos pg ON pg.pago_id = ca.pago_id
+           p.apellido_materno,
+           a.matricula
+         FROM public.comisiones_aliados ca
+         JOIN public.aliados_comerciales ac ON ac.aliado_id = ca.aliado_id
+         LEFT JOIN public.atribuciones_referido ar ON ar.atribucion_id = ca.atribucion_id
+         LEFT JOIN public.alumnos a ON a.alumno_id = ar.alumno_id
+         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
          ${whereClause}
          ORDER BY ca.created_at DESC`,
         valores
@@ -224,14 +233,14 @@ module.exports = function createAlianzasRouter(pool) {
     const { fecha_corte = null } = req.body || {};
     try {
       await pool.query(
-        `CALL sp_aprobar_comisiones_disponibles(COALESCE($1::date, CURRENT_DATE))`,
+        `CALL public.sp_aprobar_comisiones_disponibles(COALESCE($1::date, CURRENT_DATE))`,
         [fecha_corte]
       );
 
       const { rows: aprobadas } = await pool.query(
-        `SELECT comision_id, aliado_id, inscripcion_id, monto_comision, estatus
-         FROM comisiones_aliados
-         WHERE estatus = 'aprobada'::estatus_comision`
+        `SELECT comision_id, aliado_id, atribucion_id, referencia_operacion, monto_comision, estatus_comision
+         FROM public.comisiones_aliados
+         WHERE estatus_comision = 'aprobada'`
       );
 
       for (const c of aprobadas) {
@@ -260,7 +269,7 @@ module.exports = function createAlianzasRouter(pool) {
 
     try {
       await pool.query(
-        `CALL sp_liquidar_comisiones_aliado($1, $2, COALESCE($3::date, CURRENT_DATE))`,
+        `CALL public.sp_liquidar_comisiones_aliado($1, $2, COALESCE($3::date, CURRENT_DATE))`,
         [aliado_id, referencia_liquidacion, fecha_liquidacion]
       );
 
