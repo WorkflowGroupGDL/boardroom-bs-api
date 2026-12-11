@@ -942,6 +942,101 @@ app.post('/api/webhooks/hubspot', (req, res) => {
   res.status(200).send('EVENT_RECEIVED');
 });
 
+//=======================================================
+//NEWSLETTERS & NOTICIAS RSS
+//=======================================================
+
+// --- FUNCIONES AUXILIARES RSS ---
+function escapeXml(str = '') {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function stripHtml(html = '') {
+  return String(html).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function buildRssXml({ title, link, description, rows, detailPage, idField }) {
+  const itemsXml = rows
+    .filter((row) => {
+      const est = String(row.estado || row.status || (row.publicado === false ? 'borrador' : 'publicado')).toLowerCase();
+      return est !== 'borrador' && est !== 'archivado';
+    })
+    .map((row) => {
+      const slugOrId = encodeURIComponent(row.slug || row[idField] || row.id || '');
+      const itemLink = `https://boardroom-business.school/${detailPage}?slug=${slugOrId}`;
+      const rawDate = row.fecha_publicacion || row.created_at;
+      const pubDate = rawDate && !Number.isNaN(new Date(rawDate).getTime())
+        ? new Date(rawDate).toUTCString()
+        : new Date().toUTCString();
+      const summary = row.resumen || row.subtitulo || stripHtml(row.contenido || row.cuerpo || '').slice(0, 240);
+
+      return `
+    <item>
+      <title>${escapeXml(row.titulo || 'Sin título')}</title>
+      <link>${escapeXml(itemLink)}</link>
+      <guid isPermaLink="false">${escapeXml(String(row[idField] || row.id || itemLink))}</guid>
+      <pubDate>${escapeXml(pubDate)}</pubDate>
+      ${row.categoria ? `<category>${escapeXml(row.categoria)}</category>` : ''}
+      <description><![CDATA[${summary}]]></description>
+    </item>`;
+    })
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>${escapeXml(title)}</title>
+    <link>${escapeXml(link)}</link>
+    <description>${escapeXml(description)}</description>
+    <language>es-mx</language>
+    ${itemsXml}
+  </channel>
+</rss>`;
+}
+
+// --- RUTAS RSS (colocar antes de rutas /:slug o /:id) ---
+app.get('/api/noticias/rss', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM noticias ORDER BY fecha_publicacion DESC NULLS LAST, id DESC LIMIT 50');
+    const xml = buildRssXml({
+      title: 'Noticias — Boardroom Business School',
+      link: 'https://boardroom-business.school/noticias.html',
+      description: 'Noticias, anuncios y actualidad directiva de Boardroom Business School.',
+      rows,
+      detailPage: 'noticia-detalle.html',
+      idField: 'noticia_id',
+    });
+    res.set('Content-Type', 'application/rss+xml; charset=utf-8');
+    res.send(xml);
+  } catch (err) {
+    res.status(500).send('Error generando RSS de noticias');
+  }
+});
+
+app.get('/api/newsletters/rss', async (req, res) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM newsletters ORDER BY fecha_publicacion DESC NULLS LAST, id DESC LIMIT 50');
+    const xml = buildRssXml({
+      title: 'Newsletters — Boardroom Business School',
+      link: 'https://boardroom-business.school/newsletters.html',
+      description: 'Ediciones editoriales, insights directivos y newsletters de Boardroom Business School.',
+      rows,
+      detailPage: 'newsletter-detalle.html',
+      idField: 'newsletter_id',
+    });
+    res.set('Content-Type', 'application/rss+xml; charset=utf-8');
+    res.send(xml);
+  } catch (err) {
+    res.status(500).send('Error generando RSS de newsletters');
+  }
+});
+
+
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
 // =======================================================
