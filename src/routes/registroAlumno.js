@@ -12,7 +12,8 @@ async function enviarAHubSpot({
   matricula,
   planId,
   generacion,
-  inscripcionId
+  inscripcionId,
+  utmSource
 }) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
@@ -140,7 +141,9 @@ async function enviarAHubSpot({
     inscripcionId,
     matricula,
     planId,
-    generacion
+    generacion,
+    utm_source: utmSource || null,
+    codigo_referido: utmSource || null
   };
 }
 
@@ -162,8 +165,22 @@ module.exports = (pool) => {
       grado_academico_previo,
       institucion_procedencia,
       empresa_actual,
-      puesto_actual
+      puesto_actual,
+      utm_source,
+      codigo_referido,
+      utm_medium,
+      utm_campaign
     } = req.body || {};
+
+    const rawReferencia =
+      utm_source ||
+      codigo_referido ||
+      req.headers['x-referral-source'] ||
+      '';
+    const utmSourceLimpio =
+      typeof rawReferencia === 'string' && rawReferencia.trim()
+        ? rawReferencia.trim()
+        : null;
 
     const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
@@ -193,7 +210,7 @@ module.exports = (pool) => {
       await client.query('BEGIN');
 
       const [planCheck, cicloCheck] = await Promise.all([
-        client.query('SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1::int', [planIdNum]),
+        client.query('SELECT * FROM public.planes_estudio WHERE plan_id = $1::int', [planIdNum]),
         client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int', [cicloIdNum])
       ]);
 
@@ -206,6 +223,10 @@ module.exports = (pool) => {
         await client.query('ROLLBACK');
         return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloIdNum} no existe.` });
       }
+
+      const planRow = planCheck.rows[0];
+      const programaCodigo =
+        planRow.clave_plan || planRow.codigo_plan || planRow.clave || String(planIdNum);
 
       // 1. Persona
       const personaBuscada = await client.query(
@@ -329,9 +350,87 @@ module.exports = (pool) => {
         ]
       );
 
+      const inscripcionCreada = inscripcionNueva.rows[0];
+      const nombreCompleto = [nombre, apellido_paterno, apellido_materno]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      // 4. Registrar atribución en public.atribuciones_referido si existe utm_source / codigo_referido
+      let atribucionRegistrada = null;
+      if (utmSourceLimpio) {
+        const aliadoRes = await client.query(
+          `SELECT aliado_id, codigo_referido
+           FROM public.aliados_comerciales
+           WHERE UPPER(codigo_referido) = UPPER($1)
+              OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
+           LIMIT 1`,
+          [utmSourceLimpio]
+        );
+
+        const aliadoId = aliadoRes.rows[0]?.aliado_id || null;
+        const codigoParaAtribucion = aliadoRes.rows[0]?.codigo_referido || utmSourceLimpio;
+
+        const atribucionRes = await client.query(
+          `INSERT INTO public.atribuciones_referido (
+             aliado_id,
+             codigo_referido,
+             prospecto_id,
+             alumno_id,
+             correo_prospecto,
+             nombre_prospecto,
+             programa_codigo,
+             origen_canal,
+             utm_source,
+             utm_medium,
+             utm_campaign,
+             metadata,
+             estatus_atribucion,
+             atribuido_at,
+             expira_at
+           )
+           VALUES (
+             $1::uuid,
+             $2,
+             $3::uuid,
+             $4::uuid,
+             $5,
+             $6,
+             $7,
+             'enlace',
+             $8,
+             $9,
+             $10,
+             $11::jsonb,
+             'activa',
+             NOW(),
+             NOW() + INTERVAL '8 days'
+           )
+           RETURNING *`,
+          [
+            aliadoId,
+            codigoParaAtribucion,
+            personaId,
+            alumnoId,
+            cleanEmail,
+            nombreCompleto || cleanEmail,
+            programaCodigo,
+            utmSourceLimpio,
+            utm_medium ? String(utm_medium).trim() : null,
+            utm_campaign ? String(utm_campaign).trim() : null,
+            JSON.stringify({
+              inscripcion_id: inscripcionCreada.inscripcion_id,
+              plan_id: planIdNum,
+              ciclo_ingreso_id: cicloIdNum,
+              matricula
+            })
+          ]
+        );
+        atribucionRegistrada = atribucionRes.rows[0];
+      }
+
       await client.query('COMMIT');
 
-      const inscripcionCreada = inscripcionNueva.rows[0];
       const apellidoCompleto = [apellido_paterno, apellido_materno].filter(Boolean).join(' ').trim();
 
       try {
@@ -344,7 +443,8 @@ module.exports = (pool) => {
           matricula,
           planId: planIdNum,
           generacion: generacion ? String(generacion).trim() : null,
-          inscripcionId: inscripcionCreada.inscripcion_id
+          inscripcionId: inscripcionCreada.inscripcion_id,
+          utmSource: utmSourceLimpio
         });
 
         if (hsResult.contactId) {
@@ -382,6 +482,9 @@ module.exports = (pool) => {
             'crear_inscripcion_contacto',
             JSON.stringify({
               ...hsResult,
+              utm_source: utmSourceLimpio,
+              codigo_referido: utmSourceLimpio,
+              atribucion_id: atribucionRegistrada?.atribucion_id || null,
               password_hash_enviado: Boolean(passwordHash)
             }),
             'exitoso'
@@ -393,6 +496,8 @@ module.exports = (pool) => {
           persona_id: personaId,
           alumno_id: alumnoId,
           matricula,
+          utm_source: utmSourceLimpio,
+          atribucion: atribucionRegistrada,
           inscripcion: {
             ...inscripcionCreada,
             hubspot_contact_id: hsResult.contactId || 'sin_contacto',
@@ -414,7 +519,14 @@ module.exports = (pool) => {
             'sin_id',
             'db_a_hubspot',
             'crear_inscripcion_contacto',
-            JSON.stringify({ email: cleanEmail, plan_id: planIdNum, generacion }),
+            JSON.stringify({
+              email: cleanEmail,
+              plan_id: planIdNum,
+              generacion,
+              utm_source: utmSourceLimpio,
+              codigo_referido: utmSourceLimpio,
+              atribucion_id: atribucionRegistrada?.atribucion_id || null
+            }),
             'error',
             hsError.message
           ]
@@ -427,6 +539,8 @@ module.exports = (pool) => {
           persona_id: personaId,
           alumno_id: alumnoId,
           matricula,
+          utm_source: utmSourceLimpio,
+          atribucion: atribucionRegistrada,
           inscripcion: inscripcionCreada
         });
       }

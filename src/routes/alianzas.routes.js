@@ -289,5 +289,176 @@ module.exports = function createAlianzasRouter(pool) {
     }
   });
 
+  // POST /api/alianzas/comisiones/calcular-pago
+  router.post('/comisiones/calcular-pago', async (req, res) => {
+    const { pago_id } = req.body || {};
+
+    if (!pago_id) {
+      return res.status(400).json({ ok: false, error: 'Se requiere pago_id' });
+    }
+
+    const client = await pool.connect();
+
+    try {
+      await client.query('BEGIN');
+
+      const pagoRes = await client.query(
+        `SELECT
+           pg.pago_id,
+           pg.inscripcion_id,
+           pg.monto_pagado,
+           pg.estatus,
+           pg.fecha_pago,
+           ip.alumno_id,
+           ip.plan_id,
+           a.persona_id
+         FROM public.pagos_alumnos pg
+         JOIN public.inscripciones_programa ip ON ip.inscripcion_id = pg.inscripcion_id
+         JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+         WHERE pg.pago_id = $1::uuid
+         LIMIT 1`,
+        [pago_id]
+      );
+
+      if (pagoRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Pago no encontrado' });
+      }
+
+      const pago = pagoRes.rows[0];
+      if (pago.estatus !== 'aplicado') {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          ok: false,
+          error: `El pago está en estatus '${pago.estatus}'; solo se calculan comisiones sobre pagos aplicados.`
+        });
+      }
+
+      const atribRes = await client.query(
+        `SELECT
+           ar.atribucion_id,
+           ar.aliado_id,
+           ar.codigo_referido,
+           ar.expira_at,
+           ar.estatus_atribucion,
+           ac.nombre_aliado,
+           ac.tipo_comision,
+           ac.valor_comision,
+           ac.base_calculo,
+           ac.dias_garantia
+         FROM public.atribuciones_referido ar
+         JOIN public.aliados_comerciales ac ON ac.aliado_id = ar.aliado_id
+         WHERE (ar.alumno_id = $1::uuid OR ar.prospecto_id = $2::uuid)
+           AND COALESCE(ar.estatus_atribucion, 'activa') = 'activa'
+           AND (ar.expira_at IS NULL OR ar.expira_at >= NOW())
+         ORDER BY ar.atribuido_at DESC NULLS LAST, ar.created_at DESC
+         LIMIT 1`,
+        [pago.alumno_id, pago.persona_id]
+      );
+
+      if (atribRes.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return res.status(200).json({
+          ok: true,
+          comision_generada: false,
+          motivo: 'El alumno no tiene una atribución de referido activa y vigente'
+        });
+      }
+
+      const atrib = atribRes.rows[0];
+      const montoBase = Number(pago.monto_pagado || 0);
+      const tarifa = Number(atrib.valor_comision || 0);
+      const diasGarantia = Number.isInteger(Number(atrib.dias_garantia))
+        ? Number(atrib.dias_garantia)
+        : 15;
+
+      const montoComision =
+        atrib.tipo_comision === 'monto_fijo'
+          ? Number(tarifa.toFixed(2))
+          : Number(((montoBase * tarifa) / 100).toFixed(2));
+
+      const existenteRes = await client.query(
+        `SELECT comision_id, estatus_comision
+         FROM public.comisiones_aliados
+         WHERE pago_id = $1::uuid AND aliado_id = $2::uuid
+         LIMIT 1`,
+        [pago.pago_id, atrib.aliado_id]
+      );
+
+      let comisionRow;
+      if (existenteRes.rowCount > 0) {
+        const updRes = await client.query(
+          `UPDATE public.comisiones_aliados
+           SET monto_base = $1::numeric(12,2),
+               porcentaje_comision = $2::numeric(12,2),
+               monto_comision = $3::numeric(12,2),
+               fecha_disponible = COALESCE(
+                 fecha_disponible,
+                 (CURRENT_DATE + ($4::int || ' days')::interval)::date
+               ),
+               updated_at = NOW()
+           WHERE comision_id = $5::uuid
+           RETURNING *`,
+          [montoBase, tarifa, montoComision, diasGarantia, existenteRes.rows[0].comision_id]
+        );
+        comisionRow = updRes.rows[0];
+      } else {
+        const insRes = await client.query(
+          `INSERT INTO public.comisiones_aliados (
+             aliado_id,
+             atribucion_id,
+             inscripcion_id,
+             pago_id,
+             estatus_comision,
+             monto_base,
+             porcentaje_comision,
+             monto_comision,
+             fecha_disponible
+           )
+           VALUES (
+             $1::uuid,
+             $2::uuid,
+             $3::uuid,
+             $4::uuid,
+             'en_garantia',
+             $5::numeric(12,2),
+             $6::numeric(12,2),
+             $7::numeric(12,2),
+             (CURRENT_DATE + ($8::int || ' days')::interval)::date
+           )
+           RETURNING *`,
+          [
+            atrib.aliado_id,
+            atrib.atribucion_id,
+            pago.inscripcion_id,
+            pago.pago_id,
+            montoBase,
+            tarifa,
+            montoComision,
+            diasGarantia
+          ]
+        );
+        comisionRow = insRes.rows[0];
+      }
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        ok: true,
+        comision_generada: true,
+        aliado: atrib.nombre_aliado,
+        codigo_referido: atrib.codigo_referido,
+        dias_garantia: diasGarantia,
+        comision: comisionRow
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      console.error('Error calculando comisión de aliado:', err);
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
   return router;
 };
