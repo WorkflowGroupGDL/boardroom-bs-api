@@ -14,16 +14,31 @@ const generarSlug = (texto) =>
 module.exports = function createNewslettersRouter(pool) {
   const router = express.Router();
 
-  // GET /api/newsletters
-  router.get('/', async (_req, res) => {
+  // GET /api/newsletters (acepta ?todos=1 o ?estado= para el panel admin)
+  router.get('/', async (req, res) => {
     try {
-      const queryText = `
-        SELECT id, slug, titulo, subtitulo, imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at
+      const incluirTodos = String(req.query.todos || req.query.all || '').toLowerCase() === '1' ||
+        String(req.query.todos || req.query.all || '').toLowerCase() === 'true';
+      const estadoFiltro = String(req.query.status || req.query.estado || '').trim().toLowerCase();
+
+      let queryText = `
+        SELECT id, slug, titulo, subtitulo, contenido_html, contenido_texto,
+               imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at, total_vistas_web
         FROM public.newsletters
-        WHERE status = $1
-        ORDER BY published_at DESC NULLS LAST, id DESC
       `;
-      const { rows } = await pool.query(queryText, ['publicado']);
+      const params = [];
+
+      if (estadoFiltro && estadoFiltro !== 'todos') {
+        queryText += ' WHERE LOWER(status) = $1';
+        params.push(estadoFiltro);
+      } else if (!incluirTodos) {
+        queryText += ' WHERE status = $1';
+        params.push('publicado');
+      }
+
+      queryText += ' ORDER BY published_at DESC NULLS LAST, id DESC';
+
+      const { rows } = await pool.query(queryText, params);
       return res.json(rows);
     } catch (err) {
       console.error('Error al leer newsletters de PostgreSQL:', err);
@@ -61,24 +76,29 @@ module.exports = function createNewslettersRouter(pool) {
     }
   });
 
-  // GET /api/newsletters/:slug
-  router.get('/:slug', async (req, res) => {
-    const blogSlug = String(req.params.slug || '').trim();
+  // GET /api/newsletters/:idOrSlug
+  router.get('/:idOrSlug', async (req, res) => {
+    const param = String(req.params.idOrSlug || '').trim();
+    const esIdNumerico = /^\d+$/.test(param);
 
     try {
-      const queryText = 'SELECT * FROM public.newsletters WHERE slug = $1 LIMIT 1';
-      const { rows } = await pool.query(queryText, [blogSlug]);
+      const queryText = esIdNumerico
+        ? 'SELECT * FROM public.newsletters WHERE id = $1 LIMIT 1'
+        : 'SELECT * FROM public.newsletters WHERE slug = $1 LIMIT 1';
+      const { rows } = await pool.query(queryText, [esIdNumerico ? Number(param) : param]);
 
       if (rows.length === 0) {
         return res.status(404).json({ error: 'Newsletter no encontrado' });
       }
 
-      pool
-        .query(
-          'UPDATE public.newsletters SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1 WHERE slug = $1',
-          [blogSlug]
-        )
-        .catch((err) => console.error('Error actualizando vistas de newsletter:', err));
+      if (!esIdNumerico) {
+        pool
+          .query(
+            'UPDATE public.newsletters SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1 WHERE slug = $1',
+            [param]
+          )
+          .catch((err) => console.error('Error actualizando vistas de newsletter:', err));
+      }
 
       return res.json(rows[0]);
     } catch (err) {
@@ -92,11 +112,19 @@ module.exports = function createNewslettersRouter(pool) {
     const {
       titulo,
       subtitulo,
+      resumen,
       contenido_html,
       contenido_texto,
       imagen_destacada_url,
+      imagen_url,
       autor_nombre,
+      autor,
       es_exclusivo,
+      status,
+      estado,
+      published_at,
+      fecha_publicacion,
+      slug: slugBody,
     } = req.body || {};
 
     if (!titulo || !contenido_html || !contenido_texto) {
@@ -104,9 +132,10 @@ module.exports = function createNewslettersRouter(pool) {
     }
 
     try {
-      const slug = generarSlug(titulo);
-      const status = 'publicado';
-      const published_at = new Date();
+      const slug = generarSlug(slugBody || titulo);
+      const estadoFinal = String(status || estado || 'publicado').trim().toLowerCase();
+      const fechaRaw = published_at || fecha_publicacion;
+      const publishedAtFinal = fechaRaw ? new Date(fechaRaw) : (estadoFinal === 'publicado' ? new Date() : null);
 
       const queryText = `
         INSERT INTO public.newsletters
@@ -118,14 +147,14 @@ module.exports = function createNewslettersRouter(pool) {
       const values = [
         slug,
         String(titulo).trim(),
-        subtitulo ? String(subtitulo).trim() : null,
+        (subtitulo ?? resumen) ? String(subtitulo ?? resumen).trim() : null,
         contenido_html,
         contenido_texto,
-        imagen_destacada_url ? String(imagen_destacada_url).trim() : null,
-        autor_nombre ? String(autor_nombre).trim() : 'Equipo Boardroom',
+        (imagen_destacada_url ?? imagen_url) ? String(imagen_destacada_url ?? imagen_url).trim() : null,
+        (autor_nombre ?? autor) ? String(autor_nombre ?? autor).trim() : 'Equipo Boardroom',
         Boolean(es_exclusivo),
-        status,
-        published_at,
+        estadoFinal,
+        publishedAtFinal,
       ];
 
       const { rows } = await pool.query(queryText, values);
@@ -136,6 +165,109 @@ module.exports = function createNewslettersRouter(pool) {
         return res.status(400).json({ error: 'Ya existe una publicación con un título idéntico o muy similar.' });
       }
       return res.status(500).json({ error: 'Error interno al intentar guardar la publicación.' });
+    }
+  });
+
+  // PUT /api/newsletters/:idOrSlug
+  router.put('/:idOrSlug', async (req, res) => {
+    const param = String(req.params.idOrSlug || '').trim();
+    const esIdNumerico = /^\d+$/.test(param);
+
+    const {
+      titulo,
+      subtitulo,
+      resumen,
+      contenido_html,
+      contenido_texto,
+      imagen_destacada_url,
+      imagen_url,
+      autor_nombre,
+      autor,
+      es_exclusivo,
+      status,
+      estado,
+      published_at,
+      fecha_publicacion,
+      slug: slugBody,
+    } = req.body || {};
+
+    if (!titulo || !contenido_html || !contenido_texto) {
+      return res.status(400).json({ error: 'El título, contenido_html y contenido_texto son obligatorios.' });
+    }
+
+    try {
+      const slug = generarSlug(slugBody || titulo);
+      const estadoFinal = String(status || estado || 'publicado').trim().toLowerCase();
+      const fechaRaw = published_at || fecha_publicacion;
+      const publishedAtFinal = fechaRaw ? new Date(fechaRaw) : null;
+
+      const whereClause = esIdNumerico ? 'id = $11' : 'slug = $11';
+      const targetVal = esIdNumerico ? Number(param) : param;
+
+      const queryText = `
+        UPDATE public.newsletters
+        SET slug = $1,
+            titulo = $2,
+            subtitulo = $3,
+            contenido_html = $4,
+            contenido_texto = $5,
+            imagen_destacada_url = $6,
+            autor_nombre = $7,
+            es_exclusivo = $8,
+            status = $9,
+            published_at = COALESCE($10, published_at)
+        WHERE ${whereClause}
+        RETURNING *
+      `;
+
+      const values = [
+        slug,
+        String(titulo).trim(),
+        (subtitulo ?? resumen) ? String(subtitulo ?? resumen).trim() : null,
+        contenido_html,
+        contenido_texto,
+        (imagen_destacada_url ?? imagen_url) ? String(imagen_destacada_url ?? imagen_url).trim() : null,
+        (autor_nombre ?? autor) ? String(autor_nombre ?? autor).trim() : 'Equipo Boardroom',
+        Boolean(es_exclusivo),
+        estadoFinal,
+        publishedAtFinal,
+        targetVal,
+      ];
+
+      const { rows } = await pool.query(queryText, values);
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'Newsletter no encontrado para actualizar' });
+      }
+
+      return res.json(rows[0]);
+    } catch (err) {
+      console.error('Error al actualizar newsletter en PostgreSQL:', err);
+      if (err.code === '23505') {
+        return res.status(400).json({ error: 'Ya existe una publicación con ese slug o título.' });
+      }
+      return res.status(500).json({ error: 'Error interno al actualizar la publicación.' });
+    }
+  });
+
+  // DELETE /api/newsletters/:idOrSlug
+  router.delete('/:idOrSlug', async (req, res) => {
+    const param = String(req.params.idOrSlug || '').trim();
+    const esIdNumerico = /^\d+$/.test(param);
+
+    try {
+      const queryText = esIdNumerico
+        ? 'DELETE FROM public.newsletters WHERE id = $1 RETURNING id'
+        : 'DELETE FROM public.newsletters WHERE slug = $1 RETURNING id';
+      const { rows } = await pool.query(queryText, [esIdNumerico ? Number(param) : param]);
+
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'Newsletter no encontrado para eliminar' });
+      }
+
+      return res.json({ ok: true, deletedId: rows[0].id });
+    } catch (err) {
+      console.error('Error al eliminar newsletter en PostgreSQL:', err);
+      return res.status(500).json({ error: 'Error interno al eliminar la publicación.' });
     }
   });
 
