@@ -53,11 +53,7 @@
       { "titulo": "Gestor de Clases (JSON)", "url": "director-clases", "icono": "fa-file-code" },
       { "titulo": "Biblioteca de Casos", "url": "director-casos", "icono": "fa-archive" },
       { "titulo": "Guías y Documentos", "url": "director-guias", "icono": "fa-file-alt" },
-      { "titulo": "Alertas Alumnos", "url": "director-alertas", "icono": "fa-book-reader" },
-      { "titulo": "Control Escolar", "url": "administracion.html", "icono": "fa-book-reader" },
-      { "titulo": "Cursos/ Diplomados", "url": "admin-cursos.html", "icono": "fa-book-reader" },
-      { "titulo": "Newsletters", "url": "admin-newsletters.html", "icono": "fa-book-reader" },
-      { "titulo": "Noticias", "url": "admin-noticias.html", "icono": "fa-book-reader" }
+      { "titulo": "Alertas Alumnos", "url": "director-alertas", "icono": "fa-book-reader" }
     ],
     "SuperAdmin": [
       { "titulo": "Panel Global", "url": "su-dashboard", "icono": "fa-tachometer-alt" },
