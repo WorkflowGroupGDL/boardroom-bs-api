@@ -1,6 +1,7 @@
 const express = require('express');
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
+const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
 const ESTATUS_INSCRIPCION_VALIDOS = [
   'inscrito',
   'cursando',
@@ -20,6 +21,12 @@ function normalizarTipo(tipo) {
     return 'Mini Curso';
   }
   return null;
+}
+
+function normalizarNivel(nivel, fallback = 'Foundation') {
+  if (nivel === undefined || nivel === null || String(nivel).trim() === '') return fallback;
+  const limpio = String(nivel).trim().toLowerCase();
+  return NIVELES_VALIDOS.find((n) => n.toLowerCase() === limpio) || null;
 }
 
 function generarSlug(texto) {
@@ -74,6 +81,35 @@ function normalizarTemario(temario) {
   return [];
 }
 
+function resolverMatrizPrecios(body = {}, existente = null) {
+  const baseExistente = existente
+    ? (normalizarNumero(existente.precio_autodidacta, null) ?? normalizarNumero(existente.precio, 0) ?? 0)
+    : 0;
+  const unoExistente = existente
+    ? (normalizarNumero(existente.precio_1x1, null) ?? baseExistente)
+    : null;
+  const grupalExistente = existente
+    ? (normalizarNumero(existente.precio_grupal, null) ?? baseExistente)
+    : null;
+
+  const precioInput = normalizarNumero(body.precio, null);
+  const autoInput = normalizarNumero(body.precio_autodidacta, null);
+  const unoInput = normalizarNumero(body.precio_1x1, null);
+  const grupalInput = normalizarNumero(body.precio_grupal, null);
+
+  const precioAutodidacta = autoInput ?? precioInput ?? (existente ? baseExistente : 0);
+  const precio1x1 = unoInput ?? (existente ? unoExistente : precioAutodidacta);
+  const precioGrupal = grupalInput ?? (existente ? grupalExistente : precioAutodidacta);
+  const precio = precioInput ?? autoInput ?? (existente ? (normalizarNumero(existente.precio, null) ?? precioAutodidacta) : precioAutodidacta);
+
+  return {
+    precio,
+    precio_autodidacta: precioAutodidacta,
+    precio_1x1: precio1x1,
+    precio_grupal: precioGrupal
+  };
+}
+
 function generarFolio(prefijo = 'CD') {
   const fecha = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const rand = Math.floor(1000 + Math.random() * 9000);
@@ -85,7 +121,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   // 1. CATÁLOGO
   async function listarCursos(req, res) {
-    const { tipo = '', q = '', activo = '' } = req.query || {};
+    const { tipo = '', nivel = '', q = '', activo = '' } = req.query || {};
     const condiciones = [];
     const valores = [];
 
@@ -101,6 +137,18 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       condiciones.push(`c.tipo = $${valores.length}`);
     }
 
+    if (String(nivel).trim()) {
+      const nivelNorm = normalizarNivel(String(nivel), null);
+      if (!nivelNorm) {
+        return res.status(400).json({
+          ok: false,
+          error: `Nivel inválido. Opciones permitidas: ${NIVELES_VALIDOS.join(', ')}`
+        });
+      }
+      valores.push(nivelNorm);
+      condiciones.push(`c.nivel = $${valores.length}`);
+    }
+
     const activoBool = normalizarBooleano(activo, null);
     if (activoBool !== null) {
       valores.push(activoBool);
@@ -114,6 +162,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         c.titulo ILIKE $${idx}
         OR COALESCE(c.subtitulo, '') ILIKE $${idx}
         OR COALESCE(c.clave, '') ILIKE $${idx}
+        OR COALESCE(c.nivel, '') ILIKE $${idx}
         OR COALESCE(c.instructor_nombre, '') ILIKE $${idx}
         OR COALESCE(c.descripcion, '') ILIKE $${idx}
       )`);
@@ -137,7 +186,12 @@ module.exports = function createCursosDiplomadosRouter(pool) {
          ORDER BY c.destacado DESC, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
         valores
       );
-      return res.json({ ok: true, tipos_disponibles: TIPOS_VALIDOS, data: rows });
+      return res.json({
+        ok: true,
+        tipos_disponibles: TIPOS_VALIDOS,
+        niveles_disponibles: NIVELES_VALIDOS,
+        data: rows
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -199,7 +253,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            c.clave AS clave_programa,
            c.titulo AS titulo_programa,
            c.modalidad AS modalidad_programa,
+           c.nivel AS nivel_programa,
            c.duracion_horas,
+           c.precio_autodidacta,
+           c.precio_1x1,
+           c.precio_grupal,
            p.nombre,
            p.apellido_paterno,
            p.apellido_materno,
@@ -325,7 +383,17 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       );
       const alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
 
-      const costoPactado = normalizarNumero(body.costo_pactado, Number(curso.precio || 0)) ?? 0;
+      const modalidadPrecio = String(body.modalidad_precio || body.tipo_precio || '').trim().toLowerCase();
+      let precioPorModalidad = Number(curso.precio || 0);
+      if (modalidadPrecio === 'autodidacta') {
+        precioPorModalidad = Number(curso.precio_autodidacta ?? curso.precio ?? 0);
+      } else if (modalidadPrecio === '1x1' || modalidadPrecio === 'uno_a_uno' || modalidadPrecio === '1_a_1') {
+        precioPorModalidad = Number(curso.precio_1x1 ?? curso.precio_autodidacta ?? curso.precio ?? 0);
+      } else if (modalidadPrecio === 'grupal') {
+        precioPorModalidad = Number(curso.precio_grupal ?? curso.precio_autodidacta ?? curso.precio ?? 0);
+      }
+
+      const costoPactado = normalizarNumero(body.costo_pactado, precioPorModalidad) ?? 0;
       const descuentoAplicado = normalizarNumero(body.descuento_aplicado, 0) ?? 0;
       const fechaInscripcion = normalizarFecha(body.fecha_inscripcion);
       const folioInscripcion = generarFolio(
@@ -586,12 +654,20 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   async function crearCurso(req, res) {
     const body = req.body || {};
     const tipoNorm = normalizarTipo(body.tipo);
+    const nivelNorm = normalizarNivel(body.nivel, 'Foundation');
     const titulo = body.titulo ? String(body.titulo).trim() : '';
 
     if (!tipoNorm) {
       return res.status(400).json({
         ok: false,
         error: `El campo "tipo" es obligatorio y debe ser uno de: ${TIPOS_VALIDOS.join(', ')}`
+      });
+    }
+
+    if (!nivelNorm) {
+      return res.status(400).json({
+        ok: false,
+        error: `El campo "nivel" debe ser uno de: ${NIVELES_VALIDOS.join(', ')}`
       });
     }
 
@@ -609,20 +685,23 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     const temarioNorm = normalizarTemario(body.temario);
     const activoFinal = normalizarBooleano(body.activo, true);
     const destacadoFinal = normalizarBooleano(body.destacado, false);
+    const precios = resolverMatrizPrecios(body, null);
 
     try {
       const { rows } = await pool.query(
         `INSERT INTO public.cursos_diplomados (
            tipo, clave, titulo, slug, subtitulo, descripcion, temario,
-           modalidad, duracion_horas, duracion_texto, precio, moneda,
+           modalidad, nivel, duracion_horas, duracion_texto,
+           precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
            imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
            destacado, activo
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7::jsonb,
-           $8, $9::numeric, $10, $11::numeric, $12,
-           $13, $14, $15::int, $16::date, $17::date,
-           $18::boolean, $19::boolean
+           $8, $9, $10::numeric, $11,
+           $12::numeric, $13::numeric, $14::numeric, $15::numeric, $16,
+           $17, $18, $19::int, $20::date, $21::date,
+           $22::boolean, $23::boolean
          )
          RETURNING *`,
         [
@@ -634,9 +713,13 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           body.descripcion ?? null,
           JSON.stringify(temarioNorm),
           body.modalidad ? String(body.modalidad).trim() : 'Mixta',
+          nivelNorm,
           normalizarNumero(body.duracion_horas, null),
           body.duracion_texto ? String(body.duracion_texto).trim() : null,
-          normalizarNumero(body.precio, 0) ?? 0,
+          precios.precio,
+          precios.precio_autodidacta,
+          precios.precio_1x1,
+          precios.precio_grupal,
           body.moneda ? String(body.moneda).trim().toUpperCase() : 'MXN',
           body.imagen_url ? String(body.imagen_url).trim() : null,
           body.instructor_nombre ? String(body.instructor_nombre).trim() : null,
@@ -681,11 +764,33 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       }
     }
 
+    let nivelNorm = null;
+    if (body.nivel !== undefined && body.nivel !== null && String(body.nivel).trim() !== '') {
+      nivelNorm = normalizarNivel(String(body.nivel), null);
+      if (!nivelNorm) {
+        return res.status(400).json({
+          ok: false,
+          error: `Nivel inválido. Opciones permitidas: ${NIVELES_VALIDOS.join(', ')}`
+        });
+      }
+    }
+
     const temarioNorm = body.temario !== undefined ? normalizarTemario(body.temario) : null;
     const activoNorm = normalizarBooleano(body.activo, null);
     const destacadoNorm = normalizarBooleano(body.destacado, null);
 
     try {
+      const actualRes = await pool.query(
+        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
+        [String(id).trim()]
+      );
+      if (!actualRes.rows.length) {
+        return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
+      }
+
+      const existente = actualRes.rows[0];
+      const precios = resolverMatrizPrecios(body, existente);
+
       const { rows } = await pool.query(
         `UPDATE public.cursos_diplomados
          SET tipo = COALESCE($1, tipo),
@@ -696,19 +801,23 @@ module.exports = function createCursosDiplomadosRouter(pool) {
              descripcion = COALESCE($6, descripcion),
              temario = COALESCE($7::jsonb, temario),
              modalidad = COALESCE(NULLIF($8, ''), modalidad),
-             duracion_horas = COALESCE($9::numeric, duracion_horas),
-             duracion_texto = COALESCE($10, duracion_texto),
-             precio = COALESCE($11::numeric, precio),
-             moneda = COALESCE(NULLIF($12, ''), moneda),
-             imagen_url = COALESCE($13, imagen_url),
-             instructor_nombre = COALESCE($14, instructor_nombre),
-             cupo_maximo = COALESCE($15::int, cupo_maximo),
-             fecha_inicio = COALESCE($16::date, fecha_inicio),
-             fecha_fin = COALESCE($17::date, fecha_fin),
-             destacado = COALESCE($18::boolean, destacado),
-             activo = COALESCE($19::boolean, activo),
+             nivel = COALESCE($9, nivel),
+             duracion_horas = COALESCE($10::numeric, duracion_horas),
+             duracion_texto = COALESCE($11, duracion_texto),
+             precio = $12::numeric,
+             precio_autodidacta = $13::numeric,
+             precio_1x1 = $14::numeric,
+             precio_grupal = $15::numeric,
+             moneda = COALESCE(NULLIF($16, ''), moneda),
+             imagen_url = COALESCE($17, imagen_url),
+             instructor_nombre = COALESCE($18, instructor_nombre),
+             cupo_maximo = COALESCE($19::int, cupo_maximo),
+             fecha_inicio = COALESCE($20::date, fecha_inicio),
+             fecha_fin = COALESCE($21::date, fecha_fin),
+             destacado = COALESCE($22::boolean, destacado),
+             activo = COALESCE($23::boolean, activo),
              updated_at = NOW()
-         WHERE curso_id = $20::uuid
+         WHERE curso_id = $24::uuid
          RETURNING *`,
         [
           tipoNorm,
@@ -719,9 +828,13 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           body.descripcion !== undefined ? body.descripcion : null,
           temarioNorm ? JSON.stringify(temarioNorm) : null,
           body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
+          nivelNorm,
           normalizarNumero(body.duracion_horas, null),
           body.duracion_texto !== undefined ? (body.duracion_texto ? String(body.duracion_texto).trim() : null) : null,
-          normalizarNumero(body.precio, null),
+          precios.precio,
+          precios.precio_autodidacta,
+          precios.precio_1x1,
+          precios.precio_grupal,
           body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
           body.imagen_url !== undefined ? (body.imagen_url ? String(body.imagen_url).trim() : null) : null,
           body.instructor_nombre !== undefined ? (body.instructor_nombre ? String(body.instructor_nombre).trim() : null) : null,
