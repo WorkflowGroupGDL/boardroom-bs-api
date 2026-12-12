@@ -24,22 +24,30 @@ const CAMPOS_LARGOS = [
   'contenido_principal',
   'meta_description',
   'meta_keywords',
+  'edicion',
+  'contenido',
+  'contenido_html',
+  'contenido_texto',
+  'imagen_destacada_url',
+  'autor_nombre',
+  'status',
 ];
+
+const CAMPOS_BOOLEANOS = ['activo', 'destacada', 'es_exclusivo'];
+
+const CAMPOS_ENTEROS = ['tiempo_lectura_min', 'total_vistas_web'];
+
+const CAMPOS_FECHAS = ['fecha_publicacion', 'published_at'];
 
 const CAMPOS_PERMITIDOS = new Set([
   ...Object.keys(CAMPOS_TEXTO),
   ...CAMPOS_LARGOS,
-  'activo',
-  'destacada',
-  'fecha_publicacion',
-  'tiempo_lectura_min',
+  ...CAMPOS_BOOLEANOS,
+  ...CAMPOS_ENTEROS,
+  ...CAMPOS_FECHAS,
 ]);
 
-const CAMPOS_REQUERIDOS = [
-  'categoria',
-  'titulo',
-  'contenido_principal',
-];
+const CAMPOS_REQUERIDOS = ['titulo'];
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -59,15 +67,65 @@ function generarSlug(texto) {
     .slice(0, 255);
 }
 
+function htmlATextoPlano(html) {
+  return String(html || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<\/(p|div|h[1-6]|li|tr|br)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\u00a0/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function textoPlanoAHtml(texto) {
+  const limpio = String(texto || '').trim();
+  if (!limpio) return null;
+  if (/<[a-z][\s\S]*>/i.test(limpio)) {
+    return limpio;
+  }
+  return limpio
+    .split(/\n\s*\n/)
+    .map((bloque) => bloque.trim())
+    .filter(Boolean)
+    .map((bloque) => `<p>${bloque.replace(/\n/g, '<br>')}</p>`)
+    .join('\n');
+}
+
 function normalizarBooleano(valor, campo) {
   if (typeof valor === 'boolean') return valor;
   if (typeof valor === 'number' && [0, 1].includes(valor)) return valor === 1;
   if (typeof valor === 'string') {
     const limpio = valor.trim().toLowerCase();
-    if (['1', 'true', 'si', 'sí'].includes(limpio)) return true;
+    if (['1', 'true', 'si', 'sí', 'yes'].includes(limpio)) return true;
     if (['0', 'false', 'no'].includes(limpio)) return false;
   }
   throw new ApiError(400, `${campo} debe ser booleano (true/false o 1/0).`);
+}
+
+function normalizarEntero(valor, campo) {
+  if (valor === null || valor === '') return null;
+  const numero = Number(valor);
+  if (!Number.isInteger(numero) || numero < 0) {
+    throw new ApiError(400, `${campo} debe ser un entero positivo o cero.`);
+  }
+  return numero;
+}
+
+function normalizarFecha(valor, campo) {
+  if (valor === null || valor === '') return null;
+  const fechaValida = new Date(valor);
+  if (Number.isNaN(fechaValida.getTime())) {
+    throw new ApiError(400, `${campo} no tiene un formato de fecha válido.`);
+  }
+  return fechaValida.toISOString();
 }
 
 function normalizarDatos(body, crear = false) {
@@ -117,53 +175,127 @@ function normalizarDatos(body, crear = false) {
       throw new ApiError(400, `${campo} debe ser texto.`);
     }
 
-    datos[campo] = valor?.trim() || null;
+    const limpio = valor?.trim() || null;
+    if (campo === 'status' && limpio) {
+      datos[campo] = limpio.toLowerCase();
+    } else {
+      datos[campo] = limpio;
+    }
   }
 
-  for (const campo of ['activo', 'destacada']) {
+  for (const campo of CAMPOS_BOOLEANOS) {
     if (!Object.hasOwn(body, campo)) continue;
     datos[campo] = normalizarBooleano(body[campo], campo);
   }
 
-  if (Object.hasOwn(body, 'tiempo_lectura_min')) {
-    const valor = body.tiempo_lectura_min;
+  for (const campo of CAMPOS_ENTEROS) {
+    if (!Object.hasOwn(body, campo)) continue;
+    datos[campo] = normalizarEntero(body[campo], campo);
+  }
 
-    if (valor === null || valor === '') {
-      datos.tiempo_lectura_min = null;
-    } else {
-      const minutos = Number(valor);
-      if (!Number.isInteger(minutos) || minutos < 0) {
-        throw new ApiError(400, 'tiempo_lectura_min debe ser un entero positivo o cero.');
-      }
-      datos.tiempo_lectura_min = minutos;
+  for (const campo of CAMPOS_FECHAS) {
+    if (!Object.hasOwn(body, campo)) continue;
+    datos[campo] = normalizarFecha(body[campo], campo);
+  }
+
+  // Sincronización de campos complementarios y alias del esquema de noticias
+  if (Object.hasOwn(body, 'autor') && !Object.hasOwn(body, 'autor_nombre')) {
+    datos.autor_nombre = datos.autor;
+  } else if (Object.hasOwn(body, 'autor_nombre') && !Object.hasOwn(body, 'autor')) {
+    datos.autor = datos.autor_nombre ? datos.autor_nombre.slice(0, CAMPOS_TEXTO.autor) : null;
+  }
+
+  if (Object.hasOwn(body, 'imagen_portada') && !Object.hasOwn(body, 'imagen_destacada_url')) {
+    datos.imagen_destacada_url = datos.imagen_portada;
+  } else if (Object.hasOwn(body, 'imagen_destacada_url') && !Object.hasOwn(body, 'imagen_portada')) {
+    datos.imagen_portada = datos.imagen_destacada_url
+      ? datos.imagen_destacada_url.slice(0, CAMPOS_TEXTO.imagen_portada)
+      : null;
+  }
+
+  if (Object.hasOwn(body, 'destacada') && !Object.hasOwn(body, 'es_exclusivo')) {
+    datos.es_exclusivo = datos.destacada;
+  } else if (Object.hasOwn(body, 'es_exclusivo') && !Object.hasOwn(body, 'destacada')) {
+    datos.destacada = datos.es_exclusivo;
+  }
+
+  if (Object.hasOwn(body, 'fecha_publicacion') && !Object.hasOwn(body, 'published_at')) {
+    datos.published_at = datos.fecha_publicacion;
+  } else if (Object.hasOwn(body, 'published_at') && !Object.hasOwn(body, 'fecha_publicacion')) {
+    datos.fecha_publicacion = datos.published_at;
+  }
+
+  // Sincronización de contenido / contenido_principal / contenido_html / contenido_texto
+  const tieneCampoContenido =
+    Object.hasOwn(body, 'contenido_principal') ||
+    Object.hasOwn(body, 'contenido') ||
+    Object.hasOwn(body, 'contenido_html') ||
+    Object.hasOwn(body, 'contenido_texto');
+
+  if (tieneCampoContenido) {
+    const baseContenido =
+      datos.contenido_html ??
+      datos.contenido_principal ??
+      datos.contenido ??
+      datos.contenido_texto ??
+      null;
+
+    if (!datos.contenido_html && baseContenido) {
+      datos.contenido_html = textoPlanoAHtml(baseContenido);
+    }
+
+    if (!datos.contenido_texto && (datos.contenido_html || baseContenido)) {
+      const textoExtraido = htmlATextoPlano(datos.contenido_html || baseContenido);
+      datos.contenido_texto = textoExtraido || null;
+    }
+
+    if (!datos.contenido_principal && (datos.contenido_texto || datos.contenido || datos.contenido_html)) {
+      datos.contenido_principal =
+        datos.contenido_texto || datos.contenido || htmlATextoPlano(datos.contenido_html) || null;
+    }
+
+    if (!datos.contenido && (datos.contenido_html || datos.contenido_principal)) {
+      datos.contenido = datos.contenido_html || datos.contenido_principal;
     }
   }
 
-  if (Object.hasOwn(body, 'fecha_publicacion')) {
-    const fecha = body.fecha_publicacion;
-
-    if (fecha === null || fecha === '') {
-      datos.fecha_publicacion = null;
-    } else {
-      const fechaValida = new Date(fecha);
-      if (Number.isNaN(fechaValida.getTime())) {
-        throw new ApiError(400, 'fecha_publicacion no tiene un formato de fecha válido.');
-      }
-      datos.fecha_publicacion = fechaValida.toISOString();
+  if (Object.hasOwn(body, 'status') && !Object.hasOwn(body, 'activo')) {
+    if (datos.status === 'publicado') {
+      datos.activo = true;
+    } else if (['borrador', 'archivado', 'inactivo'].includes(datos.status)) {
+      datos.activo = false;
     }
+  } else if (Object.hasOwn(body, 'activo') && !Object.hasOwn(body, 'status')) {
+    datos.status = datos.activo ? 'publicado' : 'borrador';
   }
 
   if (crear) {
     if (!datos.slug && typeof datos.titulo === 'string' && datos.titulo) {
       datos.slug = generarSlug(datos.titulo);
     }
-    if (!Object.hasOwn(datos, 'autor') || !datos.autor) {
+    if (!Object.hasOwn(body, 'autor') && !Object.hasOwn(body, 'autor_nombre')) {
       datos.autor = 'Sala de Prensa Boardroom';
+      datos.autor_nombre = 'Sala de Prensa Boardroom';
     }
-    if (!Object.hasOwn(datos, 'activo')) datos.activo = true;
-    if (!Object.hasOwn(datos, 'destacada')) datos.destacada = false;
-    if (!Object.hasOwn(datos, 'fecha_publicacion')) {
-      datos.fecha_publicacion = new Date().toISOString();
+    if (!Object.hasOwn(body, 'activo') && !Object.hasOwn(body, 'status')) {
+      datos.activo = true;
+      datos.status = 'borrador';
+    } else if (!Object.hasOwn(datos, 'activo')) {
+      datos.activo = datos.status === 'publicado';
+    } else if (!Object.hasOwn(datos, 'status')) {
+      datos.status = datos.activo ? 'publicado' : 'borrador';
+    }
+    if (!Object.hasOwn(body, 'destacada') && !Object.hasOwn(body, 'es_exclusivo')) {
+      datos.destacada = false;
+      datos.es_exclusivo = false;
+    }
+    if (!Object.hasOwn(body, 'total_vistas_web')) {
+      datos.total_vistas_web = 0;
+    }
+    if (!Object.hasOwn(body, 'fecha_publicacion') && !Object.hasOwn(body, 'published_at')) {
+      const ahora = new Date().toISOString();
+      datos.fecha_publicacion = ahora;
+      datos.published_at = datos.status === 'publicado' ? ahora : null;
     }
   }
 
@@ -173,6 +305,16 @@ function normalizarDatos(body, crear = false) {
         throw new ApiError(400, `El campo "${campo}" es obligatorio.`);
       }
     }
+  }
+
+  const cuerpoFinal =
+    datos.contenido_principal ||
+    datos.contenido ||
+    datos.contenido_html ||
+    datos.contenido_texto;
+
+  if (crear && !cuerpoFinal) {
+    throw new ApiError(400, 'El contenido de la noticia es obligatorio.');
   }
 
   if (crear && (!datos.slug || typeof datos.slug !== 'string')) {
@@ -266,11 +408,11 @@ module.exports = function createNoticiasRouter(pool) {
 
       if (categoria && String(categoria).trim()) {
         valores.push(String(categoria).trim());
-        condiciones.push(`LOWER(categoria) = LOWER($${valores.length})`);
+        condiciones.push(`LOWER(COALESCE(categoria, '')) = LOWER($${valores.length})`);
       }
 
       if (destacada === 'true' || destacada === '1') {
-        condiciones.push('destacada = TRUE');
+        condiciones.push('(destacada = TRUE OR es_exclusivo = TRUE)');
       }
 
       if (q && String(q).trim()) {
@@ -280,7 +422,8 @@ module.exports = function createNoticiasRouter(pool) {
           titulo ILIKE $${idx}
           OR COALESCE(subtitulo, '') ILIKE $${idx}
           OR COALESCE(resumen, '') ILIKE $${idx}
-          OR contenido_principal ILIKE $${idx}
+          OR COALESCE(contenido_principal, '') ILIKE $${idx}
+          OR COALESCE(contenido_texto, '') ILIKE $${idx}
         )`);
       }
 
@@ -294,11 +437,14 @@ module.exports = function createNoticiasRouter(pool) {
       const resultado = await pool.query(
         `SELECT
            id, categoria, titulo, slug, subtitulo, resumen,
-           imagen_portada, imagen_secundaria, alt_imagen,
+           contenido_principal, imagen_portada, imagen_secundaria, alt_imagen,
            autor, foto_autor, url_autor, cargo_autor,
            meta_title, meta_description, meta_keywords,
            activo, destacada, tiempo_lectura_min,
-           fecha_publicacion, fecha_creacion, fecha_actualizacion
+           fecha_publicacion, fecha_creacion, fecha_actualizacion,
+           edicion, contenido, contenido_html, contenido_texto,
+           imagen_destacada_url, autor_nombre, es_exclusivo,
+           status, published_at, total_vistas_web, updated_at
          FROM public.noticias
          WHERE ${condiciones.join(' AND ')}
          ORDER BY destacada DESC, fecha_publicacion DESC NULLS LAST, id DESC
@@ -318,7 +464,7 @@ module.exports = function createNoticiasRouter(pool) {
       const { rows } = await pool.query(`
         SELECT categoria, COUNT(*)::int AS total
         FROM public.noticias
-        WHERE activo = TRUE
+        WHERE activo = TRUE AND categoria IS NOT NULL AND BTRIM(categoria) <> ''
         GROUP BY categoria
         ORDER BY categoria ASC
       `);
@@ -373,11 +519,17 @@ module.exports = function createNoticiasRouter(pool) {
 
       const resultado = esNumerico
         ? await pool.query(
-            'SELECT * FROM public.noticias WHERE id = $1::int AND activo = TRUE LIMIT 1',
+            `UPDATE public.noticias
+             SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
+             WHERE id = $1::int AND activo = TRUE
+             RETURNING *`,
             [Number(raw)]
           )
         : await pool.query(
-            'SELECT * FROM public.noticias WHERE slug = $1 AND activo = TRUE LIMIT 1',
+            `UPDATE public.noticias
+             SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
+             WHERE slug = $1 AND activo = TRUE
+             RETURNING *`,
             [raw]
           );
 
@@ -423,6 +575,7 @@ module.exports = function createNoticiasRouter(pool) {
         (columna, i) => `${columna} = $${i + 1}`
       );
       asignaciones.push('fecha_actualizacion = NOW()');
+      asignaciones.push('updated_at = NOW()');
 
       const resultado = await pool.query(
         `UPDATE public.noticias
