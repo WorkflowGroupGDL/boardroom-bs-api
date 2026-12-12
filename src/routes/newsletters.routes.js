@@ -22,7 +22,7 @@ module.exports = function createNewslettersRouter(pool) {
       const estadoFiltro = String(req.query.status || req.query.estado || '').trim().toLowerCase();
 
       let queryText = `
-        SELECT id, slug, titulo, subtitulo, contenido_html, contenido_texto,
+        SELECT id, slug, titulo, subtitulo, edicion, categoria, contenido_html, contenido_texto,
                imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at, total_vistas_web
         FROM public.newsletters
       `;
@@ -57,9 +57,9 @@ module.exports = function createNewslettersRouter(pool) {
     try {
       const sqlMatch = `%${query}%`;
       const queryText = `
-        SELECT id, slug, titulo, subtitulo, status, published_at
+        SELECT id, slug, titulo, subtitulo, edicion, categoria, status, published_at
         FROM public.newsletters
-        WHERE (titulo ILIKE $1 OR contenido_html ILIKE $1 OR contenido_texto ILIKE $1)
+        WHERE (titulo ILIKE $1 OR subtitulo ILIKE $1 OR edicion ILIKE $1 OR categoria ILIKE $1 OR contenido_html ILIKE $1 OR contenido_texto ILIKE $1)
           AND status = 'publicado'
         ORDER BY published_at DESC NULLS LAST, id DESC
       `;
@@ -113,6 +113,8 @@ module.exports = function createNewslettersRouter(pool) {
       titulo,
       subtitulo,
       resumen,
+      edicion,
+      categoria,
       contenido_html,
       contenido_texto,
       imagen_destacada_url,
@@ -139,8 +141,8 @@ module.exports = function createNewslettersRouter(pool) {
 
       const queryText = `
         INSERT INTO public.newsletters
-          (slug, titulo, subtitulo, contenido_html, contenido_texto, imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          (slug, titulo, subtitulo, edicion, categoria, contenido_html, contenido_texto, imagen_destacada_url, autor_nombre, es_exclusivo, status, published_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING *
       `;
 
@@ -148,6 +150,8 @@ module.exports = function createNewslettersRouter(pool) {
         slug,
         String(titulo).trim(),
         (subtitulo ?? resumen) ? String(subtitulo ?? resumen).trim() : null,
+        edicion ? String(edicion).trim() : null,
+        categoria ? String(categoria).trim() : null,
         contenido_html,
         contenido_texto,
         (imagen_destacada_url ?? imagen_url) ? String(imagen_destacada_url ?? imagen_url).trim() : null,
@@ -177,6 +181,8 @@ module.exports = function createNewslettersRouter(pool) {
       titulo,
       subtitulo,
       resumen,
+      edicion,
+      categoria,
       contenido_html,
       contenido_texto,
       imagen_destacada_url,
@@ -201,7 +207,7 @@ module.exports = function createNewslettersRouter(pool) {
       const fechaRaw = published_at || fecha_publicacion;
       const publishedAtFinal = fechaRaw ? new Date(fechaRaw) : null;
 
-      const whereClause = esIdNumerico ? 'id = $11' : 'slug = $11';
+      const whereClause = esIdNumerico ? 'id = $13' : 'slug = $13';
       const targetVal = esIdNumerico ? Number(param) : param;
 
       const queryText = `
@@ -209,13 +215,15 @@ module.exports = function createNewslettersRouter(pool) {
         SET slug = $1,
             titulo = $2,
             subtitulo = $3,
-            contenido_html = $4,
-            contenido_texto = $5,
-            imagen_destacada_url = $6,
-            autor_nombre = $7,
-            es_exclusivo = $8,
-            status = $9,
-            published_at = COALESCE($10, published_at)
+            edicion = $4,
+            categoria = $5,
+            contenido_html = $6,
+            contenido_texto = $7,
+            imagen_destacada_url = $8,
+            autor_nombre = $9,
+            es_exclusivo = $10,
+            status = $11,
+            published_at = COALESCE($12, published_at)
         WHERE ${whereClause}
         RETURNING *
       `;
@@ -224,6 +232,8 @@ module.exports = function createNewslettersRouter(pool) {
         slug,
         String(titulo).trim(),
         (subtitulo ?? resumen) ? String(subtitulo ?? resumen).trim() : null,
+        edicion ? String(edicion).trim() : null,
+        categoria ? String(categoria).trim() : null,
         contenido_html,
         contenido_texto,
         (imagen_destacada_url ?? imagen_url) ? String(imagen_destacada_url ?? imagen_url).trim() : null,
