@@ -54,6 +54,12 @@ function limpiarTextoJson(val) {
   return val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
 }
 
+function textoOpcional(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  return s === '' ? null : s;
+}
+
 function normalizarBooleano(val, fallback = null) {
   if (val === undefined || val === null || val === '') return fallback;
   if (typeof val === 'boolean') return val;
@@ -104,6 +110,22 @@ function normalizarTemario(temario) {
     }
   }
   return [];
+}
+
+function normalizarMeta(meta) {
+  if (!meta) return {};
+  if (typeof meta === 'object' && !Array.isArray(meta)) return meta;
+  if (typeof meta === 'string') {
+    const trimmed = meta.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 function resolverMatrizPrecios(body = {}, existente = null) {
@@ -273,6 +295,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         OR COALESCE(c.docente, '') ILIKE $${idx}
         OR COALESCE(c.catalogo, '') ILIKE $${idx}
         OR COALESCE(c.descripcion, '') ILIKE $${idx}
+        OR COALESCE(c.descripcion_larga, '') ILIKE $${idx}
       )`);
     }
 
@@ -361,7 +384,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
             .filter(Boolean)
             .join(' · ')
           || null;
-        const metaObj = item.meta && typeof item.meta === 'object' ? item.meta : {};
+        const metaObj = normalizarMeta(item.meta);
 
         const { rows } = await client.query(
           `INSERT INTO public.cursos_diplomados (
@@ -1084,29 +1107,31 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     const destacadoFinal = normalizarBooleano(body.destacado, false);
     const precios = resolverMatrizPrecios(body, null);
 
-    const catalogoFinal = body.catalogo !== undefined && body.catalogo !== null && String(body.catalogo).trim() !== ''
-      ? String(body.catalogo).trim()
-      : null;
-
-    const docenteRaw = body.docente !== undefined && body.docente !== null && String(body.docente).trim() !== ''
-      ? String(body.docente).trim()
-      : (body.instructor_nombre !== undefined && body.instructor_nombre !== null && String(body.instructor_nombre).trim() !== ''
-        ? String(body.instructor_nombre).trim()
-        : null);
-
-    const imagenRaw = body.imagen !== undefined && body.imagen !== null && String(body.imagen).trim() !== ''
-      ? String(body.imagen).trim()
-      : (body.imagen_url !== undefined && body.imagen_url !== null && String(body.imagen_url).trim() !== ''
-        ? String(body.imagen_url).trim()
-        : null);
-
-    const imagen2Final = body.imagen2 !== undefined && body.imagen2 !== null && String(body.imagen2).trim() !== ''
-      ? String(body.imagen2).trim()
-      : null;
-
-    const fotoDocenteFinal = body.foto_docente !== undefined && body.foto_docente !== null && String(body.foto_docente).trim() !== ''
-      ? String(body.foto_docente).trim()
-      : null;
+    const docenteFinal = textoOpcional(body.docente) ?? textoOpcional(body.instructor_nombre);
+    const instructorNombreFinal = textoOpcional(body.instructor_nombre) ?? docenteFinal;
+    const imagenFinal = textoOpcional(body.imagen) ?? textoOpcional(body.imagen_url);
+    const imagenUrlFinal = textoOpcional(body.imagen_url) ?? imagenFinal;
+    const imagen2Final = textoOpcional(body.imagen2);
+    const fotoDocenteFinal = textoOpcional(body.foto_docente);
+    const urlDocenteFinal = textoOpcional(body.url_docente);
+    const descripcionDocenteFinal = textoOpcional(body.descripcion_docente);
+    const urlFinal = textoOpcional(body.url);
+    const catalogoFinal = textoOpcional(body.catalogo);
+    const mainContentFinal = textoOpcional(body.main_content ?? body.mainContent);
+    const introduccionFinal = textoOpcional(body.introduccion ?? body['introducción']);
+    const estructuraFinal = textoOpcional(body.estructura);
+    const aprendizajesFinal = textoOpcional(body.aprendizajes);
+    const metodologiaFinal = textoOpcional(body.metodologia ?? body['metodología']);
+    const perfilParticipanteFinal = textoOpcional(body.perfil_participante);
+    const faqFinal = textoOpcional(body.faq);
+    const fechaTextoFinal = textoOpcional(body.fecha_texto ?? body.fecha);
+    const mesesTextoFinal = textoOpcional(body.meses_texto ?? body.meses);
+    const horasTextoFinal = textoOpcional(body.horas_texto ?? body.horas);
+    const clasesTextoFinal = textoOpcional(body.clases_texto ?? body.clases);
+    const certificadoFinal = textoOpcional(body.certificado);
+    const dc3Final = textoOpcional(body.dc3);
+    const descripcionLargaFinal = textoOpcional(body.descripcion_larga);
+    const metaFinal = normalizarMeta(body.meta);
 
     try {
       const { rows } = await pool.query(
@@ -1114,45 +1139,72 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            tipo, clave, titulo, slug, subtitulo, descripcion, temario,
            modalidad, nivel, duracion_horas, duracion_texto,
            precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
-           imagen_url, imagen, imagen2,
-           instructor_nombre, docente, foto_docente, catalogo,
-           cupo_maximo, fecha_inicio, fecha_fin,
+           imagen_url, imagen, imagen2, url,
+           instructor_nombre, docente, foto_docente, url_docente, descripcion_docente,
+           catalogo, main_content, introduccion, estructura, aprendizajes,
+           metodologia, perfil_participante, faq,
+           fecha_texto, meses_texto, horas_texto, clases_texto,
+           certificado, dc3, descripcion_larga, meta,
+           json_id, cupo_maximo, fecha_inicio, fecha_fin,
            destacado, activo
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7::jsonb,
            $8, $9, $10::numeric, $11,
            $12::numeric, $13::numeric, $14::numeric, $15::numeric, $16,
-           $17, $18, $19,
-           $20, $21, $22, $23,
-           $24::int, $25::date, $26::date,
-           $27::boolean, $28::boolean
+           $17, $18, $19, $20,
+           $21, $22, $23, $24, $25,
+           $26, $27, $28, $29, $30,
+           $31, $32, $33,
+           $34, $35, $36, $37,
+           $38, $39, $40, $41::jsonb,
+           $42::int, $43::int, $44::date, $45::date,
+           $46::boolean, $47::boolean
          )
          RETURNING *`,
         [
           tipoNorm,
-          body.clave ? String(body.clave).trim() : null,
+          textoOpcional(body.clave),
           titulo,
           slugFinal,
-          body.subtitulo ? String(body.subtitulo).trim() : null,
+          textoOpcional(body.subtitulo),
           body.descripcion ?? null,
           JSON.stringify(temarioNorm),
-          body.modalidad ? String(body.modalidad).trim() : 'Mixta',
+          textoOpcional(body.modalidad) || 'Mixta',
           nivelNorm,
           normalizarNumero(body.duracion_horas, null),
-          body.duracion_texto ? String(body.duracion_texto).trim() : null,
+          textoOpcional(body.duracion_texto),
           precios.precio,
           precios.precio_autodidacta,
           precios.precio_1x1,
           precios.precio_grupal,
-          body.moneda ? String(body.moneda).trim().toUpperCase() : 'MXN',
-          imagenRaw,
-          imagenRaw,
+          textoOpcional(body.moneda)?.toUpperCase() || 'MXN',
+          imagenUrlFinal,
+          imagenFinal,
           imagen2Final,
-          docenteRaw,
-          docenteRaw,
+          urlFinal,
+          instructorNombreFinal,
+          docenteFinal,
           fotoDocenteFinal,
+          urlDocenteFinal,
+          descripcionDocenteFinal,
           catalogoFinal,
+          mainContentFinal,
+          introduccionFinal,
+          estructuraFinal,
+          aprendizajesFinal,
+          metodologiaFinal,
+          perfilParticipanteFinal,
+          faqFinal,
+          fechaTextoFinal,
+          mesesTextoFinal,
+          horasTextoFinal,
+          clasesTextoFinal,
+          certificadoFinal,
+          dc3Final,
+          descripcionLargaFinal,
+          JSON.stringify(metaFinal),
+          normalizarNumero(body.json_id, null),
           normalizarNumero(body.cupo_maximo, null),
           normalizarFecha(body.fecha_inicio),
           normalizarFecha(body.fecha_fin),
@@ -1221,32 +1273,46 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const existente = actualRes.rows[0];
       const precios = resolverMatrizPrecios(body, existente);
 
-      const tieneCatalogo = body.catalogo !== undefined;
-      const catalogoFinal = tieneCatalogo
-        ? (body.catalogo && String(body.catalogo).trim() ? String(body.catalogo).trim() : null)
-        : (existente.catalogo ?? null);
+      const resolverCampoTexto = (claves, fallbackExistente) => {
+        const encontrada = claves.find((k) => body[k] !== undefined);
+        if (!encontrada) return fallbackExistente ?? null;
+        return textoOpcional(body[encontrada]);
+      };
 
-      const tieneDocente = body.docente !== undefined || body.instructor_nombre !== undefined;
-      const docenteEntrada = body.docente !== undefined ? body.docente : body.instructor_nombre;
-      const docenteFinal = tieneDocente
-        ? (docenteEntrada && String(docenteEntrada).trim() ? String(docenteEntrada).trim() : null)
-        : (existente.docente ?? existente.instructor_nombre ?? null);
+      const imagenFinal = resolverCampoTexto(['imagen', 'imagen_url'], existente.imagen ?? existente.imagen_url);
+      const imagenUrlFinal = resolverCampoTexto(['imagen_url', 'imagen'], existente.imagen_url ?? existente.imagen);
+      const imagen2Final = resolverCampoTexto(['imagen2'], existente.imagen2);
+      const urlFinal = resolverCampoTexto(['url'], existente.url);
 
-      const tieneImagen = body.imagen !== undefined || body.imagen_url !== undefined;
-      const imagenEntrada = body.imagen !== undefined ? body.imagen : body.imagen_url;
-      const imagenFinal = tieneImagen
-        ? (imagenEntrada && String(imagenEntrada).trim() ? String(imagenEntrada).trim() : null)
-        : (existente.imagen ?? existente.imagen_url ?? null);
+      const docenteFinal = resolverCampoTexto(['docente', 'instructor_nombre'], existente.docente ?? existente.instructor_nombre);
+      const instructorNombreFinal = resolverCampoTexto(['instructor_nombre', 'docente'], existente.instructor_nombre ?? existente.docente);
+      const fotoDocenteFinal = resolverCampoTexto(['foto_docente'], existente.foto_docente);
+      const urlDocenteFinal = resolverCampoTexto(['url_docente'], existente.url_docente);
+      const descripcionDocenteFinal = resolverCampoTexto(['descripcion_docente'], existente.descripcion_docente);
 
-      const tieneImagen2 = body.imagen2 !== undefined;
-      const imagen2Final = tieneImagen2
-        ? (body.imagen2 && String(body.imagen2).trim() ? String(body.imagen2).trim() : null)
-        : (existente.imagen2 ?? null);
+      const catalogoFinal = resolverCampoTexto(['catalogo'], existente.catalogo);
+      const mainContentFinal = resolverCampoTexto(['main_content', 'mainContent'], existente.main_content);
+      const introduccionFinal = resolverCampoTexto(['introduccion', 'introducción'], existente.introduccion);
+      const estructuraFinal = resolverCampoTexto(['estructura'], existente.estructura);
+      const aprendizajesFinal = resolverCampoTexto(['aprendizajes'], existente.aprendizajes);
+      const metodologiaFinal = resolverCampoTexto(['metodologia', 'metodología'], existente.metodologia);
+      const perfilParticipanteFinal = resolverCampoTexto(['perfil_participante'], existente.perfil_participante);
+      const faqFinal = resolverCampoTexto(['faq'], existente.faq);
+      const fechaTextoFinal = resolverCampoTexto(['fecha_texto', 'fecha'], existente.fecha_texto);
+      const mesesTextoFinal = resolverCampoTexto(['meses_texto', 'meses'], existente.meses_texto);
+      const horasTextoFinal = resolverCampoTexto(['horas_texto', 'horas'], existente.horas_texto);
+      const clasesTextoFinal = resolverCampoTexto(['clases_texto', 'clases'], existente.clases_texto);
+      const certificadoFinal = resolverCampoTexto(['certificado'], existente.certificado);
+      const dc3Final = resolverCampoTexto(['dc3'], existente.dc3);
+      const descripcionLargaFinal = resolverCampoTexto(['descripcion_larga'], existente.descripcion_larga);
 
-      const tieneFotoDocente = body.foto_docente !== undefined;
-      const fotoDocenteFinal = tieneFotoDocente
-        ? (body.foto_docente && String(body.foto_docente).trim() ? String(body.foto_docente).trim() : null)
-        : (existente.foto_docente ?? null);
+      const metaFinal = body.meta !== undefined
+        ? normalizarMeta(body.meta)
+        : normalizarMeta(existente.meta);
+
+      const jsonIdFinal = (body.json_id !== undefined || body.id !== undefined)
+        ? normalizarNumero(body.json_id ?? body.id, null)
+        : (existente.json_id ?? null);
 
       const { rows } = await pool.query(
         `UPDATE public.cursos_diplomados
@@ -1269,42 +1335,80 @@ module.exports = function createCursosDiplomadosRouter(pool) {
              imagen_url = $17,
              imagen = $18,
              imagen2 = $19,
-             instructor_nombre = $20,
-             docente = $21,
-             foto_docente = $22,
-             catalogo = $23,
-             cupo_maximo = COALESCE($24::int, cupo_maximo),
-             fecha_inicio = COALESCE($25::date, fecha_inicio),
-             fecha_fin = COALESCE($26::date, fecha_fin),
-             destacado = COALESCE($27::boolean, destacado),
-             activo = COALESCE($28::boolean, activo),
+             url = $20,
+             instructor_nombre = $21,
+             docente = $22,
+             foto_docente = $23,
+             url_docente = $24,
+             descripcion_docente = $25,
+             catalogo = $26,
+             main_content = $27,
+             introduccion = $28,
+             estructura = $29,
+             aprendizajes = $30,
+             metodologia = $31,
+             perfil_participante = $32,
+             faq = $33,
+             fecha_texto = $34,
+             meses_texto = $35,
+             horas_texto = $36,
+             clases_texto = $37,
+             certificado = $38,
+             dc3 = $39,
+             descripcion_larga = $40,
+             meta = $41::jsonb,
+             json_id = $42::int,
+             cupo_maximo = COALESCE($43::int, cupo_maximo),
+             fecha_inicio = COALESCE($44::date, fecha_inicio),
+             fecha_fin = COALESCE($45::date, fecha_fin),
+             destacado = COALESCE($46::boolean, destacado),
+             activo = COALESCE($47::boolean, activo),
              updated_at = NOW()
-         WHERE curso_id = $29::uuid
+         WHERE curso_id = $48::uuid
          RETURNING *`,
         [
           tipoNorm,
-          body.clave !== undefined ? (body.clave ? String(body.clave).trim() : null) : null,
+          body.clave !== undefined ? textoOpcional(body.clave) : null,
           body.titulo !== undefined && body.titulo !== null ? String(body.titulo).trim() : null,
           body.slug !== undefined && body.slug !== null ? generarSlug(body.slug) : null,
-          body.subtitulo !== undefined ? (body.subtitulo ? String(body.subtitulo).trim() : null) : null,
+          body.subtitulo !== undefined ? textoOpcional(body.subtitulo) : null,
           body.descripcion !== undefined ? body.descripcion : null,
           temarioNorm ? JSON.stringify(temarioNorm) : null,
           body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
           nivelNorm,
           normalizarNumero(body.duracion_horas, null),
-          body.duracion_texto !== undefined ? (body.duracion_texto ? String(body.duracion_texto).trim() : null) : null,
+          body.duracion_texto !== undefined ? textoOpcional(body.duracion_texto) : null,
           precios.precio,
           precios.precio_autodidacta,
           precios.precio_1x1,
           precios.precio_grupal,
           body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
-          imagenFinal,
+          imagenUrlFinal,
           imagenFinal,
           imagen2Final,
-          docenteFinal,
+          urlFinal,
+          instructorNombreFinal,
           docenteFinal,
           fotoDocenteFinal,
+          urlDocenteFinal,
+          descripcionDocenteFinal,
           catalogoFinal,
+          mainContentFinal,
+          introduccionFinal,
+          estructuraFinal,
+          aprendizajesFinal,
+          metodologiaFinal,
+          perfilParticipanteFinal,
+          faqFinal,
+          fechaTextoFinal,
+          mesesTextoFinal,
+          horasTextoFinal,
+          clasesTextoFinal,
+          certificadoFinal,
+          dc3Final,
+          descripcionLargaFinal,
+          JSON.stringify(metaFinal),
+          jsonIdFinal,
           normalizarNumero(body.cupo_maximo, null),
           normalizarFecha(body.fecha_inicio),
           normalizarFecha(body.fecha_fin),
