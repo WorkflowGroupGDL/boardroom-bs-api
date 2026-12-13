@@ -1,4 +1,6 @@
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -39,6 +41,12 @@ function generarSlug(texto) {
     .replace(/^-+|-+$/g, '');
 }
 
+function limpiarTextoJson(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'string') return String(val);
+  return val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+}
+
 function normalizarBooleano(val, fallback = null) {
   if (val === undefined || val === null || val === '') return fallback;
   if (typeof val === 'boolean') return val;
@@ -51,8 +59,18 @@ function normalizarBooleano(val, fallback = null) {
 
 function normalizarNumero(val, fallback = null) {
   if (val === undefined || val === null || String(val).trim() === '') return fallback;
-  const num = Number(val);
+  if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
+  const limpio = String(val).replace(/[^0-9.-]+/g, '');
+  if (!limpio) return fallback;
+  const num = Number(limpio);
   return Number.isFinite(num) ? num : fallback;
+}
+
+function extraerHoras(val) {
+  if (val === undefined || val === null || String(val).trim() === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const match = String(val).match(/[\d.]+/);
+  return match ? normalizarNumero(match[0], null) : null;
 }
 
 function normalizarFecha(val) {
@@ -164,6 +182,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         OR COALESCE(c.clave, '') ILIKE $${idx}
         OR COALESCE(c.nivel, '') ILIKE $${idx}
         OR COALESCE(c.instructor_nombre, '') ILIKE $${idx}
+        OR COALESCE(c.docente, '') ILIKE $${idx}
+        OR COALESCE(c.catalogo, '') ILIKE $${idx}
         OR COALESCE(c.descripcion, '') ILIKE $${idx}
       )`);
     }
@@ -183,7 +203,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            GROUP BY curso_id
          ) ins ON ins.curso_id = c.curso_id
          ${whereClause}
-         ORDER BY c.destacado DESC, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
+         ORDER BY c.destacado DESC, c.json_id ASC NULLS LAST, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
         valores
       );
       return res.json({
@@ -199,6 +219,293 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   router.get('/', listarCursos);
   router.get('/list', listarCursos);
+
+  // 1B. IMPORTAR DESDE JSON (requiere índice único en json_id)
+  async function importarCursosDesdeJson(req, res) {
+    const body = req.body || {};
+    let cursos = Array.isArray(body)
+      ? body
+      : Array.isArray(body.cursos)
+        ? body.cursos
+        : null;
+
+    if (!cursos) {
+      const rutasPosibles = [
+        path.resolve(__dirname, '../../cursos.json'),
+        path.resolve(__dirname, '../cursos.json'),
+        path.resolve(process.cwd(), 'cursos.json')
+      ];
+      const rutaEncontrada = rutasPosibles.find((p) => fs.existsSync(p));
+      if (!rutaEncontrada) {
+        return res.status(400).json({
+          ok: false,
+          error: 'No se envió un arreglo de cursos en el body ni se encontró cursos.json en el servidor'
+        });
+      }
+      cursos = JSON.parse(fs.readFileSync(rutaEncontrada, 'utf8'));
+    }
+
+    if (!Array.isArray(cursos)) {
+      return res.status(400).json({ ok: false, error: 'El JSON debe contener un arreglo de cursos' });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const procesados = [];
+
+      for (const item of cursos) {
+        const jsonId = normalizarNumero(item.id ?? item.json_id, null);
+        const titulo = limpiarTextoJson(item.titulo);
+        if (!titulo) continue;
+
+        const tipoNorm = normalizarTipo(item.tipo) || 'Curso';
+        const nivelNorm = normalizarNivel(item.nivel, 'Foundation') || 'Foundation';
+        const precios = resolverMatrizPrecios(item, null);
+        const horasNum = normalizarNumero(item.duracion_horas, null) ?? extraerHoras(item.horas);
+        const docente = limpiarTextoJson(item.docente ?? item.instructor_nombre);
+        const imagen = limpiarTextoJson(item.imagen ?? item.imagen_url);
+        const slugBase = item.slug ? generarSlug(item.slug) : generarSlug(titulo);
+        const slugFinal = jsonId ? `${slugBase}-${jsonId}` : `${slugBase}-${Date.now().toString().slice(-4)}`;
+        const duracionTexto =
+          limpiarTextoJson(item.duracion_texto)
+          || [limpiarTextoJson(item.horas), limpiarTextoJson(item.clases), limpiarTextoJson(item.meses)]
+            .filter(Boolean)
+            .join(' · ')
+          || null;
+        const metaObj = item.meta && typeof item.meta === 'object' ? item.meta : {};
+
+        const { rows } = await client.query(
+          `INSERT INTO public.cursos_diplomados (
+             json_id, tipo, clave, titulo, slug, subtitulo, descripcion, temario,
+             modalidad, nivel, duracion_horas, duracion_texto,
+             precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
+             imagen_url, imagen, imagen2, url,
+             instructor_nombre, docente, foto_docente, url_docente, descripcion_docente,
+             catalogo, main_content, introduccion, estructura, aprendizajes,
+             metodologia, perfil_participante, faq,
+             fecha_texto, meses_texto, horas_texto, clases_texto,
+             certificado, dc3, descripcion_larga, meta,
+             cupo_maximo, fecha_inicio, fecha_fin, destacado, activo, updated_at
+           )
+           VALUES (
+             $1::int, $2, $3, $4, $5, $6, $7, $8::jsonb,
+             $9, $10, $11::numeric, $12,
+             $13::numeric, $14::numeric, $15::numeric, $16::numeric, $17,
+             $18, $19, $20, $21,
+             $22, $23, $24, $25, $26,
+             $27, $28, $29, $30, $31,
+             $32, $33, $34,
+             $35, $36, $37, $38,
+             $39, $40, $41, $42::jsonb,
+             $43::int, $44::date, $45::date, $46::boolean, $47::boolean, NOW()
+           )
+           ON CONFLICT (json_id) WHERE json_id IS NOT NULL
+           DO UPDATE SET
+             tipo = EXCLUDED.tipo,
+             clave = COALESCE(EXCLUDED.clave, public.cursos_diplomados.clave),
+             titulo = EXCLUDED.titulo,
+             slug = EXCLUDED.slug,
+             subtitulo = COALESCE(EXCLUDED.subtitulo, public.cursos_diplomados.subtitulo),
+             descripcion = EXCLUDED.descripcion,
+             temario = COALESCE(EXCLUDED.temario, public.cursos_diplomados.temario),
+             modalidad = EXCLUDED.modalidad,
+             nivel = EXCLUDED.nivel,
+             duracion_horas = COALESCE(EXCLUDED.duracion_horas, public.cursos_diplomados.duracion_horas),
+             duracion_texto = COALESCE(EXCLUDED.duracion_texto, public.cursos_diplomados.duracion_texto),
+             precio = EXCLUDED.precio,
+             precio_autodidacta = EXCLUDED.precio_autodidacta,
+             precio_1x1 = EXCLUDED.precio_1x1,
+             precio_grupal = EXCLUDED.precio_grupal,
+             moneda = EXCLUDED.moneda,
+             imagen_url = EXCLUDED.imagen_url,
+             imagen = EXCLUDED.imagen,
+             imagen2 = EXCLUDED.imagen2,
+             url = EXCLUDED.url,
+             instructor_nombre = EXCLUDED.instructor_nombre,
+             docente = EXCLUDED.docente,
+             foto_docente = EXCLUDED.foto_docente,
+             url_docente = EXCLUDED.url_docente,
+             descripcion_docente = EXCLUDED.descripcion_docente,
+             catalogo = EXCLUDED.catalogo,
+             main_content = EXCLUDED.main_content,
+             introduccion = EXCLUDED.introduccion,
+             estructura = EXCLUDED.estructura,
+             aprendizajes = EXCLUDED.aprendizajes,
+             metodologia = EXCLUDED.metodologia,
+             perfil_participante = EXCLUDED.perfil_participante,
+             faq = EXCLUDED.faq,
+             fecha_texto = EXCLUDED.fecha_texto,
+             meses_texto = EXCLUDED.meses_texto,
+             horas_texto = EXCLUDED.horas_texto,
+             clases_texto = EXCLUDED.clases_texto,
+             certificado = EXCLUDED.certificado,
+             dc3 = EXCLUDED.dc3,
+             descripcion_larga = EXCLUDED.descripcion_larga,
+             meta = EXCLUDED.meta,
+             activo = EXCLUDED.activo,
+             updated_at = NOW()
+           RETURNING curso_id, json_id, titulo, slug, activo`,
+          [
+            jsonId,
+            tipoNorm,
+            limpiarTextoJson(item.clave) || (jsonId ? `CUR-${String(jsonId).padStart(3, '0')}` : null),
+            titulo,
+            slugFinal,
+            limpiarTextoJson(item.subtitulo),
+            limpiarTextoJson(item.descripcion),
+            JSON.stringify(normalizarTemario(item.temario)),
+            limpiarTextoJson(item.modalidad) || 'Mixta',
+            nivelNorm,
+            horasNum,
+            duracionTexto,
+            precios.precio,
+            precios.precio_autodidacta,
+            precios.precio_1x1,
+            precios.precio_grupal,
+            limpiarTextoJson(item.moneda)?.toUpperCase() || 'MXN',
+            imagen,
+            imagen,
+            limpiarTextoJson(item.imagen2),
+            limpiarTextoJson(item.url),
+            docente,
+            docente,
+            limpiarTextoJson(item.foto_docente),
+            limpiarTextoJson(item.url_docente),
+            limpiarTextoJson(item.descripcion_docente),
+            limpiarTextoJson(item.catalogo),
+            limpiarTextoJson(item.mainContent ?? item.main_content),
+            limpiarTextoJson(item['introducción'] ?? item.introduccion),
+            limpiarTextoJson(item.estructura),
+            limpiarTextoJson(item.aprendizajes),
+            limpiarTextoJson(item['metodología'] ?? item.metodologia),
+            limpiarTextoJson(item.perfil_participante),
+            limpiarTextoJson(item.faq),
+            limpiarTextoJson(item.fecha ?? item.fecha_texto),
+            limpiarTextoJson(item.meses ?? item.meses_texto),
+            limpiarTextoJson(item.horas ?? item.horas_texto),
+            limpiarTextoJson(item.clases ?? item.clases_texto),
+            limpiarTextoJson(item.certificado),
+            limpiarTextoJson(item.dc3),
+            limpiarTextoJson(item.descripcion_larga),
+            JSON.stringify(metaObj),
+            normalizarNumero(item.cupo_maximo, null),
+            normalizarFecha(item.fecha_inicio),
+            normalizarFecha(item.fecha_fin),
+            normalizarBooleano(item.destacado, false),
+            normalizarBooleano(item.activo, true)
+          ]
+        );
+
+        if (rows.length) {
+          procesados.push(rows[0]);
+        }
+      }
+
+      await client.query('COMMIT');
+      return res.json({
+        ok: true,
+        total_procesados: procesados.length,
+        data: procesados
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  }
+
+  router.post('/importar-json', importarCursosDesdeJson);
+
+  const multer = require('multer');
+
+// Ajusta FRONTEND_CURSOS_DIR según dónde esté tu carpeta "cursos" respecto a routes/
+const FRONTEND_CURSOS_DIR = path.resolve(__dirname, '../../cursos');
+fs.mkdirSync(FRONTEND_CURSOS_DIR, { recursive: true });
+
+const uploadCursoImg = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 100 * 1024 } // 100 KB exactos
+});
+
+function sanitizarNombreArchivo(nombre) {
+  const base = path.basename(String(nombre || 'imagen.webp'))
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || `curso-${Date.now()}.webp`;
+}
+
+// Listar todas las imágenes de la carpeta "cursos"
+router.get('/imagenes-cursos', (req, res) => {
+  try {
+    const extPermitidas = new Set(['.webp', '.jpg', '.jpeg', '.png', '.gif', '.avif']);
+    const archivos = fs.readdirSync(FRONTEND_CURSOS_DIR, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => entry.name)
+      .filter((name) => extPermitidas.has(path.extname(name).toLowerCase()))
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => `cursos/${name}`);
+
+    return res.json({ ok: true, carpeta: 'cursos', data: archivos });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+  // Subir imagen a la carpeta "cursos" con límite de 100 KB
+  router.post('/subir-imagen-curso', (req, res, next) => {
+    uploadCursoImg.single('imagen')(req, res, (err) => {
+      if (err && err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({
+          ok: false,
+          error: 'La imagen supera el tamaño máximo permitido de 100 KB.'
+        });
+      }
+      if (err) {
+        return res.status(400).json({ ok: false, error: err.message });
+      }
+      next();
+    });
+  }, (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ ok: false, error: 'No se recibió ningún archivo de imagen.' });
+      }
+      if (req.file.size > 100 * 1024) {
+        return res.status(413).json({
+          ok: false,
+          error: 'La imagen supera el tamaño máximo permitido de 100 KB.'
+        });
+      }
+
+      const nombreSolicitado = req.body?.nombre_archivo
+        ? sanitizarNombreArchivo(req.body.nombre_archivo)
+        : sanitizarNombreArchivo(req.file.originalname);
+
+      const extOriginal = path.extname(sanitizarNombreArchivo(req.file.originalname)) || '.webp';
+      const nombreFinal = path.extname(nombreSolicitado)
+        ? nombreSolicitado
+        : `${nombreSolicitado}${extOriginal}`;
+
+      const destino = path.resolve(FRONTEND_CURSOS_DIR, nombreFinal);
+      if (!destino.startsWith(FRONTEND_CURSOS_DIR + path.sep)) {
+        return res.status(400).json({ ok: false, error: 'Nombre de archivo no válido.' });
+      }
+
+      fs.writeFileSync(destino, req.file.buffer);
+      return res.status(201).json({
+        ok: true,
+        ruta: `cursos/${nombreFinal}`,
+        size_kb: Number((req.file.size / 1024).toFixed(2))
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
 
   // 2. INSCRIPCIONES
   router.get('/inscripciones', async (req, res) => {
