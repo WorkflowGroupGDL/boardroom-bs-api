@@ -26,7 +26,7 @@ function normalizarTipo(tipo) {
   const limpio = tipo.trim().toLowerCase();
   if (limpio === 'curso') return 'Curso';
   if (limpio === 'diplomado') return 'Diplomado';
-  if (limpio === 'mini curso' || limpio === 'minicurso' || limpio === 'mini_curso') {
+  if (limpio === 'mini curso' || limpio === 'minicurso' || limpio === 'mini_curso' || limpio === 'micro curso' || limpio === 'microcurso') {
     return 'Mini Curso';
   }
   return null;
@@ -237,18 +237,13 @@ function formatearPrecioJson(row) {
 function mapearRegistroAJsonFrontend(row, indexFallback) {
   const metaRaw = normalizarMeta(row.meta);
   const metaOrdenado = {
-    title: metaRaw.title || '',
-    description: metaRaw.description || '',
+    title: metaRaw.title || row.titulo || '',
+    description: metaRaw.description || row.descripcion_larga || '',
     keywords: metaRaw.keywords || ''
   };
   for (const [k, v] of Object.entries(metaRaw)) {
     if (!(k in metaOrdenado)) metaOrdenado[k] = v;
   }
-
-  const descripcionCorta =
-    textoOpcional(row.descripcion) ??
-    textoOpcional(metaRaw.description) ??
-    '';
 
   return {
     id: row.json_id ?? indexFallback,
@@ -267,14 +262,13 @@ function mapearRegistroAJsonFrontend(row, indexFallback) {
     meses: row.meses_texto ?? '',
     horas: row.horas_texto ?? (row.duracion_horas ? `${row.duracion_horas} horas` : ''),
     clases: row.clases_texto ?? '',
-    modalidad: row.modalidad ?? '',
+    modalidad: row.modalidad ?? 'Mixta',
     certificado: row.certificado ?? '',
     dc3: row.dc3 ?? 'No',
     docente: row.docente ?? row.instructor_nombre ?? '',
     foto_docente: row.foto_docente ?? '',
     url_docente: row.url_docente ?? '#',
     descripcion_docente: row.descripcion_docente ?? '',
-    descripcion: descripcionCorta,
     imagen: row.imagen ?? row.imagen_url ?? '',
     imagen2: row.imagen2 ?? '',
     url: row.url ?? '#',
@@ -283,10 +277,120 @@ function mapearRegistroAJsonFrontend(row, indexFallback) {
   };
 }
 
+function limpiarCodigoReferido(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  return s ? s.slice(0, 120) : null;
+}
+
+async function registrarAtribucionAlianzaEnInscripcion(client, {
+  codigoReferido,
+  personaId,
+  alumnoId,
+  inscripcionCdId,
+  correoProspecto,
+  nombreProspecto,
+  programaCodigo,
+  utmSource,
+  utmMedium,
+  utmCampaign,
+  metadata = {}
+}) {
+  const codigoLimpio = limpiarCodigoReferido(codigoReferido || utmSource);
+  if (!codigoLimpio) return null;
+
+  const aliadoRes = await client.query(
+    `SELECT aliado_id, codigo_referido, nombre_aliado, tipo_comision, valor_comision, base_calculo, dias_garantia
+     FROM public.aliados_comerciales
+     WHERE UPPER(codigo_referido) = UPPER($1)
+        OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
+     LIMIT 1`,
+    [codigoLimpio]
+  );
+
+  if (!aliadoRes.rows.length) {
+    return { aliado_encontrado: false, codigo_capturado: codigoLimpio };
+  }
+
+  const aliado = aliadoRes.rows[0];
+
+  const atribRes = await client.query(
+    `INSERT INTO public.atribuciones_referido (
+       aliado_id,
+       persona_id,
+       prospecto_id,
+       alumno_id,
+       inscripcion_id,
+       codigo_referido,
+       codigo_capturado,
+       correo_prospecto,
+       nombre_prospecto,
+       programa_codigo,
+       origen_canal,
+       utm_source,
+       utm_medium,
+       utm_campaign,
+       metadata,
+       estatus_atribucion,
+       fecha_registro,
+       atribuido_at,
+       expira_at,
+       es_ultima_atribucion
+     )
+     VALUES (
+       $1::uuid,
+       $2::uuid,
+       $2::uuid,
+       $3::uuid,
+       $4::uuid,
+       $5,
+       $5,
+       $6,
+       $7,
+       $8,
+       'enlace',
+       $9,
+       $10,
+       $11,
+       $12::jsonb,
+       'activa',
+       NOW(),
+       NOW(),
+       NOW() + INTERVAL '8 days',
+       TRUE
+     )
+     RETURNING *`,
+    [
+      aliado.aliado_id,
+      personaId,
+      alumnoId || null,
+      inscripcionCdId || null,
+      aliado.codigo_referido,
+      correoProspecto || null,
+      nombreProspecto || null,
+      programaCodigo || null,
+      utmSource || codigoLimpio,
+      utmMedium || null,
+      utmCampaign || null,
+      JSON.stringify({
+        ...metadata,
+        canal: 'cursos_diplomados_inscripcion',
+        inscripcion_cd_id: inscripcionCdId
+      })
+    ]
+  );
+
+  return {
+    aliado_encontrado: true,
+    aliado,
+    atribucion: atribRes.rows[0]
+  };
+}
+
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
 
-  // 1. CATÁLOGO
+  // 1. CATÁLOGO (sin columnas eliminadas: subtitulo, descripcion, temario)
   async function listarCursos(req, res) {
     const { tipo = '', nivel = '', q = '', activo = '' } = req.query || {};
     const condiciones = [];
@@ -368,7 +472,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   router.get('/', listarCursos);
   router.get('/list', listarCursos);
 
-  // 1B. IMPORTAR DESDE JSON (requiere índice único en json_id)
+  // 1B. IMPORTAR DESDE JSON (alineado a tabla definitiva sin subtitulo, descripcion ni temario)
   async function importarCursosDesdeJson(req, res) {
     const body = req.body || {};
     let cursos = Array.isArray(body)
@@ -561,7 +665,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   router.post('/importar-json', importarCursosDesdeJson);
 
   // 1B-2. EXPORTAR SQL A DOS JSON SEPARADOS (cursos/cursos.json y diplomados/diplomados.json)
-  // Sobrescribe desde cero cada archivo para eliminar cualquier registro previo o duplicado.
+  // Sobrescribe desde cero cada archivo (flag 'w' en disco local y SHA completo en GitHub) para evitar duplicados.
   async function generarArchivosJsonSeparados(req, res) {
     try {
       const { rows } = await pool.query(
@@ -586,7 +690,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const contenidoCursos = JSON.stringify(cursosJson, null, 2);
       const contenidoDiplomados = JSON.stringify(diplomadosJson, null, 2);
 
-      // 1. Escribir / sobrescribir desde cero en el disco local del servidor (flag 'w' trunca el archivo previo)
       const baseDir = process.cwd();
       const rutaCursosLocal = path.resolve(baseDir, 'cursos/cursos.json');
       const rutaDiplomadosLocal = path.resolve(baseDir, 'diplomados/diplomados.json');
@@ -597,7 +700,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       fs.writeFileSync(rutaCursosLocal, contenidoCursos, { encoding: 'utf8', flag: 'w' });
       fs.writeFileSync(rutaDiplomadosLocal, contenidoDiplomados, { encoding: 'utf8', flag: 'w' });
 
-      // 2. Si está configurado GitHub (GITHUB_TOKEN y FRONTEND_REPO), reemplazar ambos archivos en el repo frontend
       let githubSincronizado = false;
       if (process.env.GITHUB_TOKEN && process.env.FRONTEND_REPO) {
         await subirArchivoAGitHub({
@@ -865,7 +967,19 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         }
       }
 
+      const utmSourceCapturado = limpiarCodigoReferido(
+        body.utm_source || body.codigo_referido || req.headers['x-referral-source']
+      );
+      const utmMediumCapturado = limpiarCodigoReferido(body.utm_medium);
+      const utmCampaignCapturado = limpiarCodigoReferido(body.utm_campaign);
+
       let personaId = String(body.persona_id || '').trim();
+      let personaDatos = {
+        nombre: body.nombre ? String(body.nombre).trim() : null,
+        apellido_paterno: body.apellido_paterno ? String(body.apellido_paterno).trim() : null,
+        apellido_materno: body.apellido_materno ? String(body.apellido_materno).trim() : null,
+        email_personal: body.email_personal ? String(body.email_personal).trim().toLowerCase() : null
+      };
 
       if (!personaId) {
         const nombre = String(body.nombre || '').trim();
@@ -884,26 +998,78 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         }
 
         const existingPer = await client.query(
-          `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
+          `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal, utm_source
+           FROM public.personas
+           WHERE LOWER(email_personal) = $1
+           LIMIT 1`,
           [emailPersonal]
         );
 
         if (existingPer.rows.length) {
-          personaId = existingPer.rows[0].persona_id;
+          const perRow = existingPer.rows[0];
+          personaId = perRow.persona_id;
+          personaDatos = {
+            nombre: perRow.nombre || nombre,
+            apellido_paterno: perRow.apellido_paterno || apellidoPaterno,
+            apellido_materno: perRow.apellido_materno || apellidoMaterno,
+            email_personal: perRow.email_personal || emailPersonal
+          };
+          if (utmSourceCapturado) {
+            await client.query(
+              `UPDATE public.personas
+               SET utm_source = COALESCE(utm_source, $1)
+               WHERE persona_id = $2::uuid`,
+              [utmSourceCapturado, personaId]
+            );
+          }
         } else {
           const newPer = await client.query(
             `INSERT INTO public.personas (
-               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, empresa_actual
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, empresa_actual, utm_source
              )
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING persona_id`,
-            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, empresaActual]
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING persona_id, nombre, apellido_paterno, apellido_materno, email_personal`,
+            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, empresaActual, utmSourceCapturado]
           );
-          personaId = newPer.rows[0].persona_id;
+          const perRow = newPer.rows[0];
+          personaId = perRow.persona_id;
+          personaDatos = {
+            nombre: perRow.nombre,
+            apellido_paterno: perRow.apellido_paterno,
+            apellido_materno: perRow.apellido_materno,
+            email_personal: perRow.email_personal
+          };
         }
       } else if (!UUID_REGEX.test(personaId)) {
         await client.query('ROLLBACK');
         return res.status(400).json({ ok: false, error: 'persona_id inválido' });
+      } else {
+        const perById = await client.query(
+          `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal
+           FROM public.personas
+           WHERE persona_id = $1::uuid
+           LIMIT 1`,
+          [personaId]
+        );
+        if (!perById.rows.length) {
+          await client.query('ROLLBACK');
+          return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
+        }
+        const perRow = perById.rows[0];
+        personaDatos = {
+          nombre: perRow.nombre,
+          apellido_paterno: perRow.apellido_paterno,
+          apellido_materno: perRow.apellido_materno,
+          email_personal: perRow.email_personal
+        };
+        if (utmSourceCapturado) {
+          await client.query(
+            `UPDATE public.personas
+             SET utm_source = COALESCE(utm_source, $1)
+             WHERE persona_id = $2::uuid`,
+            [utmSourceCapturado, personaId]
+          );
+        }
       }
 
       const alumRes = await client.query(
@@ -932,11 +1098,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const inscRes = await client.query(
         `INSERT INTO public.inscripciones_cursos_diplomados (
            curso_id, persona_id, alumno_id, folio_inscripcion, fecha_inscripcion,
-           estatus, costo_pactado, descuento_aplicado, moneda, observaciones
+           estatus, costo_pactado, descuento_aplicado, moneda, observaciones, utm_source
          )
          VALUES (
            $1::uuid, $2::uuid, $3::uuid, $4, COALESCE($5::date, CURRENT_DATE),
-           'inscrito', $6::numeric, $7::numeric, $8, $9
+           'inscrito', $6::numeric, $7::numeric, $8, $9, $10
          )
          RETURNING *`,
         [
@@ -948,7 +1114,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           costoPactado,
           descuentoAplicado,
           curso.moneda || 'MXN',
-          body.observaciones ? String(body.observaciones).trim() : null
+          body.observaciones ? String(body.observaciones).trim() : null,
+          utmSourceCapturado
         ]
       );
 
@@ -982,11 +1149,40 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         pagoInicial = pagoRes.rows[0];
       }
 
+      const nombreCompleto = [
+        personaDatos.nombre,
+        personaDatos.apellido_paterno,
+        personaDatos.apellido_materno
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      const atribucionAlianza = await registrarAtribucionAlianzaEnInscripcion(client, {
+        codigoReferido: utmSourceCapturado,
+        personaId,
+        alumnoId,
+        inscripcionCdId: inscripcion.inscripcion_cd_id,
+        correoProspecto: personaDatos.email_personal,
+        nombreProspecto: nombreCompleto || null,
+        programaCodigo: curso.clave || curso.slug || String(curso.curso_id),
+        utmSource: utmSourceCapturado,
+        utmMedium: utmMediumCapturado,
+        utmCampaign: utmCampaignCapturado,
+        metadata: {
+          curso_id: curso.curso_id,
+          titulo_programa: curso.titulo,
+          tipo_programa: curso.tipo,
+          modalidad_precio: modalidadPrecio || 'base',
+          folio_inscripcion: folioInscripcion
+        }
+      });
+
       await client.query('COMMIT');
       return res.status(201).json({
         ok: true,
         data: inscripcion,
-        pago_inicial: pagoInicial
+        pago_inicial: pagoInicial,
+        alianza: atribucionAlianza
       });
     } catch (err) {
       await client.query('ROLLBACK');
