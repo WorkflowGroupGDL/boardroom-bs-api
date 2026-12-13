@@ -219,10 +219,68 @@ async function subirArchivoAGitHub({ filePath, buffer, message }) {
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Error subiendo imagen a GitHub (${res.status}): ${errText}`);
+    throw new Error(`Error subiendo archivo a GitHub (${res.status}): ${errText}`);
   }
 
   return res.json();
+}
+
+function formatearPrecioJson(row) {
+  const val = row.precio ?? row.precio_autodidacta;
+  if (val === null || val === undefined || val === '') return '';
+  const num = Number(val);
+  if (!Number.isFinite(num)) return String(val);
+  const moneda = (row.moneda || 'MXN').toUpperCase();
+  return `${num.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${moneda}`;
+}
+
+function mapearRegistroAJsonFrontend(row, indexFallback) {
+  const metaRaw = normalizarMeta(row.meta);
+  const metaOrdenado = {
+    title: metaRaw.title || '',
+    description: metaRaw.description || '',
+    keywords: metaRaw.keywords || ''
+  };
+  for (const [k, v] of Object.entries(metaRaw)) {
+    if (!(k in metaOrdenado)) metaOrdenado[k] = v;
+  }
+
+  const descripcionCorta =
+    textoOpcional(row.descripcion) ??
+    textoOpcional(metaRaw.description) ??
+    '';
+
+  return {
+    id: row.json_id ?? indexFallback,
+    activo: row.activo ? 1 : 0,
+    catalogo: row.catalogo ?? '',
+    titulo: row.titulo ?? '',
+    mainContent: row.main_content ?? '',
+    "introducción": row.introduccion ?? '',
+    estructura: row.estructura ?? '',
+    aprendizajes: row.aprendizajes ?? '',
+    "metodología": row.metodologia ?? '',
+    perfil_participante: row.perfil_participante ?? '',
+    faq: row.faq ?? '',
+    fecha: row.fecha_texto ?? '',
+    precio: formatearPrecioJson(row),
+    meses: row.meses_texto ?? '',
+    horas: row.horas_texto ?? (row.duracion_horas ? `${row.duracion_horas} horas` : ''),
+    clases: row.clases_texto ?? '',
+    modalidad: row.modalidad ?? '',
+    certificado: row.certificado ?? '',
+    dc3: row.dc3 ?? 'No',
+    docente: row.docente ?? row.instructor_nombre ?? '',
+    foto_docente: row.foto_docente ?? '',
+    url_docente: row.url_docente ?? '#',
+    descripcion_docente: row.descripcion_docente ?? '',
+    descripcion: descripcionCorta,
+    imagen: row.imagen ?? row.imagen_url ?? '',
+    imagen2: row.imagen2 ?? '',
+    url: row.url ?? '#',
+    descripcion_larga: row.descripcion_larga ?? '',
+    meta: metaOrdenado
+  };
 }
 
 module.exports = function createCursosDiplomadosRouter(pool) {
@@ -501,6 +559,84 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   }
 
   router.post('/importar-json', importarCursosDesdeJson);
+
+  // 1B-2. EXPORTAR SQL A DOS JSON SEPARADOS (cursos/cursos.json y diplomados/diplomados.json)
+  // Sobrescribe desde cero cada archivo para eliminar cualquier registro previo o duplicado.
+  async function generarArchivosJsonSeparados(req, res) {
+    try {
+      const { rows } = await pool.query(
+        `SELECT *
+         FROM public.cursos_diplomados
+         ORDER BY json_id ASC NULLS LAST, created_at ASC`
+      );
+
+      const diplomadosRows = rows.filter((r) => normalizarTipo(r.tipo) === 'Diplomado');
+      const cursosRows = rows.filter((r) => {
+        const t = normalizarTipo(r.tipo);
+        return t === 'Curso' || t === 'Mini Curso';
+      });
+
+      const diplomadosJson = diplomadosRows.map((row, idx) =>
+        mapearRegistroAJsonFrontend(row, idx + 1)
+      );
+      const cursosJson = cursosRows.map((row, idx) =>
+        mapearRegistroAJsonFrontend(row, idx + 1)
+      );
+
+      const contenidoCursos = JSON.stringify(cursosJson, null, 2);
+      const contenidoDiplomados = JSON.stringify(diplomadosJson, null, 2);
+
+      // 1. Escribir / sobrescribir desde cero en el disco local del servidor (flag 'w' trunca el archivo previo)
+      const baseDir = process.cwd();
+      const rutaCursosLocal = path.resolve(baseDir, 'cursos/cursos.json');
+      const rutaDiplomadosLocal = path.resolve(baseDir, 'diplomados/diplomados.json');
+
+      fs.mkdirSync(path.dirname(rutaCursosLocal), { recursive: true });
+      fs.mkdirSync(path.dirname(rutaDiplomadosLocal), { recursive: true });
+
+      fs.writeFileSync(rutaCursosLocal, contenidoCursos, { encoding: 'utf8', flag: 'w' });
+      fs.writeFileSync(rutaDiplomadosLocal, contenidoDiplomados, { encoding: 'utf8', flag: 'w' });
+
+      // 2. Si está configurado GitHub (GITHUB_TOKEN y FRONTEND_REPO), reemplazar ambos archivos en el repo frontend
+      let githubSincronizado = false;
+      if (process.env.GITHUB_TOKEN && process.env.FRONTEND_REPO) {
+        await subirArchivoAGitHub({
+          filePath: 'cursos/cursos.json',
+          buffer: Buffer.from(contenidoCursos, 'utf8'),
+          message: 'chore(cursos): regenerar cursos/cursos.json limpio desde SQL'
+        });
+        await subirArchivoAGitHub({
+          filePath: 'diplomados/diplomados.json',
+          buffer: Buffer.from(contenidoDiplomados, 'utf8'),
+          message: 'chore(diplomados): regenerar diplomados/diplomados.json limpio desde SQL'
+        });
+        githubSincronizado = true;
+      }
+
+      return res.json({
+        ok: true,
+        mensaje: 'Archivos JSON regenerados desde cero sin duplicados.',
+        github_sincronizado: githubSincronizado,
+        archivos: {
+          cursos: {
+            ruta: 'cursos/cursos.json',
+            total: cursosJson.length,
+            data: cursosJson
+          },
+          diplomados: {
+            ruta: 'diplomados/diplomados.json',
+            total: diplomadosJson.length,
+            data: diplomadosJson
+          }
+        }
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  router.post('/exportar-json', generarArchivosJsonSeparados);
+  router.get('/exportar-json', generarArchivosJsonSeparados);
 
   // 1C. IMÁGENES DE CARPETA "cursos" EN REPOSITORIO FRONTEND (GITHUB)
   router.get('/imagenes-cursos', async (req, res) => {
