@@ -1,6 +1,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const multer = require('multer');
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -13,6 +14,12 @@ const ESTATUS_INSCRIPCION_VALIDOS = [
   'constancia_emitida'
 ];
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_CURSOS_IMG_BYTES = 100 * 1024; // 100 KB exactos
+
+const uploadCursoImg = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_CURSOS_IMG_BYTES }
+});
 
 function normalizarTipo(tipo) {
   if (typeof tipo !== 'string') return null;
@@ -132,6 +139,87 @@ function generarFolio(prefijo = 'CD') {
   const fecha = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const rand = Math.floor(1000 + Math.random() * 9000);
   return `${prefijo}-${fecha}-${rand}`;
+}
+
+function sanitizarNombreArchivo(nombre) {
+  const base = path.basename(String(nombre || 'imagen.webp'))
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || `curso-${Date.now()}.webp`;
+}
+
+function obtenerConfigGitHubFrontend() {
+  const token = String(process.env.GITHUB_TOKEN || '').trim();
+  const fullRepo = String(process.env.FRONTEND_REPO || '').trim();
+  const branch = String(process.env.FRONTEND_BRANCH || 'main').trim() || 'main';
+  const carpeta = String(process.env.FRONTEND_CURSOS_PATH || 'cursos')
+    .trim()
+    .replace(/^\/+|\/+$/g, '') || 'cursos';
+
+  if (!token || !fullRepo || !fullRepo.includes('/')) {
+    throw new Error('Configura GITHUB_TOKEN y FRONTEND_REPO (formato propietario/repositorio) en el backend.');
+  }
+
+  const [owner, repo] = fullRepo.split('/');
+  return { token, owner, repo, branch, carpeta };
+}
+
+async function obtenerShaArchivoGitHub({ owner, repo, branch, filePath, token }) {
+  const encodedPath = encodeURIComponent(filePath).replace(/%2F/g, '/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`;
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28'
+    }
+  });
+
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Error consultando archivo en GitHub (${res.status}): ${errText}`);
+  }
+
+  const data = await res.json();
+  return data?.sha || null;
+}
+
+async function subirArchivoAGitHub({ filePath, buffer, message }) {
+  const { token, owner, repo, branch } = obtenerConfigGitHubFrontend();
+  const shaExistente = await obtenerShaArchivoGitHub({ owner, repo, branch, filePath, token });
+
+  const encodedPath = encodeURIComponent(filePath).replace(/%2F/g, '/');
+  const url = `https://api.github.com/repos/${owner}/${repo}/contents/${encodedPath}`;
+  const body = {
+    message,
+    content: buffer.toString('base64'),
+    branch
+  };
+  if (shaExistente) {
+    body.sha = shaExistente;
+  }
+
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'X-GitHub-Api-Version': '2022-11-28'
+    },
+    body: JSON.stringify(body)
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Error subiendo imagen a GitHub (${res.status}): ${errText}`);
+  }
+
+  return res.json();
 }
 
 module.exports = function createCursosDiplomadosRouter(pool) {
@@ -418,45 +506,43 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   router.post('/importar-json', importarCursosDesdeJson);
 
-  const multer = require('multer');
+  // 1C. IMÁGENES DE CARPETA "cursos" EN REPOSITORIO FRONTEND (GITHUB)
+  router.get('/imagenes-cursos', async (req, res) => {
+    try {
+      const { token, owner, repo, branch, carpeta } = obtenerConfigGitHubFrontend();
+      const encodedCarpeta = encodeURIComponent(carpeta).replace(/%2F/g, '/');
+      const url = `https://api.github.com/repos/${owner}/${repo}/contents/${encodedCarpeta}?ref=${encodeURIComponent(branch)}`;
 
-// Ajusta FRONTEND_CURSOS_DIR según dónde esté tu carpeta "cursos" respecto a routes/
-const FRONTEND_CURSOS_DIR = path.resolve(__dirname, '../../cursos');
-fs.mkdirSync(FRONTEND_CURSOS_DIR, { recursive: true });
+      const ghRes = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28'
+        }
+      });
 
-const uploadCursoImg = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 100 * 1024 } // 100 KB exactos
-});
+      if (ghRes.status === 404) {
+        return res.json({ ok: true, carpeta, data: [] });
+      }
+      if (!ghRes.ok) {
+        const txt = await ghRes.text();
+        throw new Error(`GitHub API (${ghRes.status}): ${txt}`);
+      }
 
-function sanitizarNombreArchivo(nombre) {
-  const base = path.basename(String(nombre || 'imagen.webp'))
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return base || `curso-${Date.now()}.webp`;
-}
+      const items = await ghRes.json();
+      const extPermitidas = new Set(['.webp', '.jpg', '.jpeg', '.png', '.gif', '.avif']);
 
-// Listar todas las imágenes de la carpeta "cursos"
-router.get('/imagenes-cursos', (req, res) => {
-  try {
-    const extPermitidas = new Set(['.webp', '.jpg', '.jpeg', '.png', '.gif', '.avif']);
-    const archivos = fs.readdirSync(FRONTEND_CURSOS_DIR, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name)
-      .filter((name) => extPermitidas.has(path.extname(name).toLowerCase()))
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => `cursos/${name}`);
+      const archivos = (Array.isArray(items) ? items : [])
+        .filter((item) => item.type === 'file' && extPermitidas.has(path.extname(item.name).toLowerCase()))
+        .map((item) => `${carpeta}/${item.name}`)
+        .sort((a, b) => a.localeCompare(b));
 
-    return res.json({ ok: true, carpeta: 'cursos', data: archivos });
-  } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
-  }
-});
+      return res.json({ ok: true, carpeta, data: archivos });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
 
-  // Subir imagen a la carpeta "cursos" con límite de 100 KB
   router.post('/subir-imagen-curso', (req, res, next) => {
     uploadCursoImg.single('imagen')(req, res, (err) => {
       if (err && err.code === 'LIMIT_FILE_SIZE') {
@@ -470,37 +556,41 @@ router.get('/imagenes-cursos', (req, res) => {
       }
       next();
     });
-  }, (req, res) => {
+  }, async (req, res) => {
     try {
       if (!req.file) {
         return res.status(400).json({ ok: false, error: 'No se recibió ningún archivo de imagen.' });
       }
-      if (req.file.size > 100 * 1024) {
+      if (req.file.size > MAX_CURSOS_IMG_BYTES) {
         return res.status(413).json({
           ok: false,
           error: 'La imagen supera el tamaño máximo permitido de 100 KB.'
         });
       }
 
+      const { carpeta } = obtenerConfigGitHubFrontend();
+      const extOriginal = path.extname(sanitizarNombreArchivo(req.file.originalname)) || '.webp';
       const nombreSolicitado = req.body?.nombre_archivo
         ? sanitizarNombreArchivo(req.body.nombre_archivo)
         : sanitizarNombreArchivo(req.file.originalname);
 
-      const extOriginal = path.extname(sanitizarNombreArchivo(req.file.originalname)) || '.webp';
       const nombreFinal = path.extname(nombreSolicitado)
         ? nombreSolicitado
         : `${nombreSolicitado}${extOriginal}`;
 
-      const destino = path.resolve(FRONTEND_CURSOS_DIR, nombreFinal);
-      if (!destino.startsWith(FRONTEND_CURSOS_DIR + path.sep)) {
-        return res.status(400).json({ ok: false, error: 'Nombre de archivo no válido.' });
-      }
+      const rutaRepo = `${carpeta}/${nombreFinal}`;
 
-      fs.writeFileSync(destino, req.file.buffer);
+      await subirArchivoAGitHub({
+        filePath: rutaRepo,
+        buffer: req.file.buffer,
+        message: `chore(cursos): subir imagen ${rutaRepo} desde panel admin`
+      });
+
       return res.status(201).json({
         ok: true,
-        ruta: `cursos/${nombreFinal}`,
-        size_kb: Number((req.file.size / 1024).toFixed(2))
+        ruta: rutaRepo,
+        size_kb: Number((req.file.size / 1024).toFixed(2)),
+        nota: 'Subida al repositorio del frontend; Render publicará el archivo en el próximo deploy.'
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -994,21 +1084,49 @@ router.get('/imagenes-cursos', (req, res) => {
     const destacadoFinal = normalizarBooleano(body.destacado, false);
     const precios = resolverMatrizPrecios(body, null);
 
+    const catalogoFinal = body.catalogo !== undefined && body.catalogo !== null && String(body.catalogo).trim() !== ''
+      ? String(body.catalogo).trim()
+      : null;
+
+    const docenteRaw = body.docente !== undefined && body.docente !== null && String(body.docente).trim() !== ''
+      ? String(body.docente).trim()
+      : (body.instructor_nombre !== undefined && body.instructor_nombre !== null && String(body.instructor_nombre).trim() !== ''
+        ? String(body.instructor_nombre).trim()
+        : null);
+
+    const imagenRaw = body.imagen !== undefined && body.imagen !== null && String(body.imagen).trim() !== ''
+      ? String(body.imagen).trim()
+      : (body.imagen_url !== undefined && body.imagen_url !== null && String(body.imagen_url).trim() !== ''
+        ? String(body.imagen_url).trim()
+        : null);
+
+    const imagen2Final = body.imagen2 !== undefined && body.imagen2 !== null && String(body.imagen2).trim() !== ''
+      ? String(body.imagen2).trim()
+      : null;
+
+    const fotoDocenteFinal = body.foto_docente !== undefined && body.foto_docente !== null && String(body.foto_docente).trim() !== ''
+      ? String(body.foto_docente).trim()
+      : null;
+
     try {
       const { rows } = await pool.query(
         `INSERT INTO public.cursos_diplomados (
            tipo, clave, titulo, slug, subtitulo, descripcion, temario,
            modalidad, nivel, duracion_horas, duracion_texto,
            precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
-           imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+           imagen_url, imagen, imagen2,
+           instructor_nombre, docente, foto_docente, catalogo,
+           cupo_maximo, fecha_inicio, fecha_fin,
            destacado, activo
          )
          VALUES (
            $1, $2, $3, $4, $5, $6, $7::jsonb,
            $8, $9, $10::numeric, $11,
            $12::numeric, $13::numeric, $14::numeric, $15::numeric, $16,
-           $17, $18, $19::int, $20::date, $21::date,
-           $22::boolean, $23::boolean
+           $17, $18, $19,
+           $20, $21, $22, $23,
+           $24::int, $25::date, $26::date,
+           $27::boolean, $28::boolean
          )
          RETURNING *`,
         [
@@ -1028,8 +1146,13 @@ router.get('/imagenes-cursos', (req, res) => {
           precios.precio_1x1,
           precios.precio_grupal,
           body.moneda ? String(body.moneda).trim().toUpperCase() : 'MXN',
-          body.imagen_url ? String(body.imagen_url).trim() : null,
-          body.instructor_nombre ? String(body.instructor_nombre).trim() : null,
+          imagenRaw,
+          imagenRaw,
+          imagen2Final,
+          docenteRaw,
+          docenteRaw,
+          fotoDocenteFinal,
+          catalogoFinal,
           normalizarNumero(body.cupo_maximo, null),
           normalizarFecha(body.fecha_inicio),
           normalizarFecha(body.fecha_fin),
@@ -1098,6 +1221,33 @@ router.get('/imagenes-cursos', (req, res) => {
       const existente = actualRes.rows[0];
       const precios = resolverMatrizPrecios(body, existente);
 
+      const tieneCatalogo = body.catalogo !== undefined;
+      const catalogoFinal = tieneCatalogo
+        ? (body.catalogo && String(body.catalogo).trim() ? String(body.catalogo).trim() : null)
+        : (existente.catalogo ?? null);
+
+      const tieneDocente = body.docente !== undefined || body.instructor_nombre !== undefined;
+      const docenteEntrada = body.docente !== undefined ? body.docente : body.instructor_nombre;
+      const docenteFinal = tieneDocente
+        ? (docenteEntrada && String(docenteEntrada).trim() ? String(docenteEntrada).trim() : null)
+        : (existente.docente ?? existente.instructor_nombre ?? null);
+
+      const tieneImagen = body.imagen !== undefined || body.imagen_url !== undefined;
+      const imagenEntrada = body.imagen !== undefined ? body.imagen : body.imagen_url;
+      const imagenFinal = tieneImagen
+        ? (imagenEntrada && String(imagenEntrada).trim() ? String(imagenEntrada).trim() : null)
+        : (existente.imagen ?? existente.imagen_url ?? null);
+
+      const tieneImagen2 = body.imagen2 !== undefined;
+      const imagen2Final = tieneImagen2
+        ? (body.imagen2 && String(body.imagen2).trim() ? String(body.imagen2).trim() : null)
+        : (existente.imagen2 ?? null);
+
+      const tieneFotoDocente = body.foto_docente !== undefined;
+      const fotoDocenteFinal = tieneFotoDocente
+        ? (body.foto_docente && String(body.foto_docente).trim() ? String(body.foto_docente).trim() : null)
+        : (existente.foto_docente ?? null);
+
       const { rows } = await pool.query(
         `UPDATE public.cursos_diplomados
          SET tipo = COALESCE($1, tipo),
@@ -1116,15 +1266,20 @@ router.get('/imagenes-cursos', (req, res) => {
              precio_1x1 = $14::numeric,
              precio_grupal = $15::numeric,
              moneda = COALESCE(NULLIF($16, ''), moneda),
-             imagen_url = COALESCE($17, imagen_url),
-             instructor_nombre = COALESCE($18, instructor_nombre),
-             cupo_maximo = COALESCE($19::int, cupo_maximo),
-             fecha_inicio = COALESCE($20::date, fecha_inicio),
-             fecha_fin = COALESCE($21::date, fecha_fin),
-             destacado = COALESCE($22::boolean, destacado),
-             activo = COALESCE($23::boolean, activo),
+             imagen_url = $17,
+             imagen = $18,
+             imagen2 = $19,
+             instructor_nombre = $20,
+             docente = $21,
+             foto_docente = $22,
+             catalogo = $23,
+             cupo_maximo = COALESCE($24::int, cupo_maximo),
+             fecha_inicio = COALESCE($25::date, fecha_inicio),
+             fecha_fin = COALESCE($26::date, fecha_fin),
+             destacado = COALESCE($27::boolean, destacado),
+             activo = COALESCE($28::boolean, activo),
              updated_at = NOW()
-         WHERE curso_id = $24::uuid
+         WHERE curso_id = $29::uuid
          RETURNING *`,
         [
           tipoNorm,
@@ -1143,8 +1298,13 @@ router.get('/imagenes-cursos', (req, res) => {
           precios.precio_1x1,
           precios.precio_grupal,
           body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
-          body.imagen_url !== undefined ? (body.imagen_url ? String(body.imagen_url).trim() : null) : null,
-          body.instructor_nombre !== undefined ? (body.instructor_nombre ? String(body.instructor_nombre).trim() : null) : null,
+          imagenFinal,
+          imagenFinal,
+          imagen2Final,
+          docenteFinal,
+          docenteFinal,
+          fotoDocenteFinal,
+          catalogoFinal,
           normalizarNumero(body.cupo_maximo, null),
           normalizarFecha(body.fecha_inicio),
           normalizarFecha(body.fecha_fin),

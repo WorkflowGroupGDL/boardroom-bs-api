@@ -48,6 +48,16 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', message: 'API de Boardroom Business School activa' });
 });
 
+app.get('/api/wakeup', async (req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.status(200).json({ status: 'awake', timestamp: Date.now() });
+  } catch (error) {
+    console.warn('Despertando PostgreSQL...', error.message);
+    res.status(503).json({ status: 'waking_up' });
+  }
+});
+
 // =======================================================
 // VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
 // =======================================================
