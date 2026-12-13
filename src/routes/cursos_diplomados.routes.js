@@ -93,25 +93,6 @@ function normalizarFecha(val) {
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
 }
 
-function normalizarTemario(temario) {
-  if (temario === undefined || temario === null || temario === '') return [];
-  if (Array.isArray(temario)) return temario.map((x) => String(x).trim()).filter(Boolean);
-  if (typeof temario === 'string') {
-    const trimmed = temario.trim();
-    if (!trimmed) return [];
-    try {
-      const parsed = JSON.parse(trimmed);
-      return Array.isArray(parsed) ? parsed : [String(parsed)];
-    } catch {
-      return trimmed
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-    }
-  }
-  return [];
-}
-
 function normalizarMeta(meta) {
   if (!meta) return {};
   if (typeof meta === 'object' && !Array.isArray(meta)) return meta;
@@ -288,13 +269,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const idx = valores.length;
       condiciones.push(`(
         c.titulo ILIKE $${idx}
-        OR COALESCE(c.subtitulo, '') ILIKE $${idx}
         OR COALESCE(c.clave, '') ILIKE $${idx}
         OR COALESCE(c.nivel, '') ILIKE $${idx}
         OR COALESCE(c.instructor_nombre, '') ILIKE $${idx}
         OR COALESCE(c.docente, '') ILIKE $${idx}
         OR COALESCE(c.catalogo, '') ILIKE $${idx}
-        OR COALESCE(c.descripcion, '') ILIKE $${idx}
         OR COALESCE(c.descripcion_larga, '') ILIKE $${idx}
       )`);
     }
@@ -388,7 +367,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
         const { rows } = await client.query(
           `INSERT INTO public.cursos_diplomados (
-             json_id, tipo, clave, titulo, slug, subtitulo, descripcion, temario,
+             json_id, tipo, clave, titulo, slug,
              modalidad, nivel, duracion_horas, duracion_texto,
              precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
              imagen_url, imagen, imagen2, url,
@@ -400,16 +379,16 @@ module.exports = function createCursosDiplomadosRouter(pool) {
              cupo_maximo, fecha_inicio, fecha_fin, destacado, activo, updated_at
            )
            VALUES (
-             $1::int, $2, $3, $4, $5, $6, $7, $8::jsonb,
-             $9, $10, $11::numeric, $12,
-             $13::numeric, $14::numeric, $15::numeric, $16::numeric, $17,
-             $18, $19, $20, $21,
-             $22, $23, $24, $25, $26,
-             $27, $28, $29, $30, $31,
-             $32, $33, $34,
-             $35, $36, $37, $38,
-             $39, $40, $41, $42::jsonb,
-             $43::int, $44::date, $45::date, $46::boolean, $47::boolean, NOW()
+             $1::int, $2, $3, $4, $5,
+             $6, $7, $8::numeric, $9,
+             $10::numeric, $11::numeric, $12::numeric, $13::numeric, $14,
+             $15, $16, $17, $18,
+             $19, $20, $21, $22, $23,
+             $24, $25, $26, $27, $28,
+             $29, $30, $31,
+             $32, $33, $34, $35,
+             $36, $37, $38, $39::jsonb,
+             $40::int, $41::date, $42::date, $43::boolean, $44::boolean, NOW()
            )
            ON CONFLICT (json_id) WHERE json_id IS NOT NULL
            DO UPDATE SET
@@ -417,9 +396,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
              clave = COALESCE(EXCLUDED.clave, public.cursos_diplomados.clave),
              titulo = EXCLUDED.titulo,
              slug = EXCLUDED.slug,
-             subtitulo = COALESCE(EXCLUDED.subtitulo, public.cursos_diplomados.subtitulo),
-             descripcion = EXCLUDED.descripcion,
-             temario = COALESCE(EXCLUDED.temario, public.cursos_diplomados.temario),
              modalidad = EXCLUDED.modalidad,
              nivel = EXCLUDED.nivel,
              duracion_horas = COALESCE(EXCLUDED.duracion_horas, public.cursos_diplomados.duracion_horas),
@@ -463,9 +439,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
             limpiarTextoJson(item.clave) || (jsonId ? `CUR-${String(jsonId).padStart(3, '0')}` : null),
             titulo,
             slugFinal,
-            limpiarTextoJson(item.subtitulo),
-            limpiarTextoJson(item.descripcion),
-            JSON.stringify(normalizarTemario(item.temario)),
             limpiarTextoJson(item.modalidad) || 'Mixta',
             nivelNorm,
             horasNum,
@@ -1102,7 +1075,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       ? generarSlug(body.slug)
       : `${generarSlug(titulo)}-${Date.now().toString().slice(-4)}`;
 
-    const temarioNorm = normalizarTemario(body.temario);
     const activoFinal = normalizarBooleano(body.activo, true);
     const destacadoFinal = normalizarBooleano(body.destacado, false);
     const precios = resolverMatrizPrecios(body, null);
@@ -1136,7 +1108,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     try {
       const { rows } = await pool.query(
         `INSERT INTO public.cursos_diplomados (
-           tipo, clave, titulo, slug, subtitulo, descripcion, temario,
+           tipo, clave, titulo, slug,
            modalidad, nivel, duracion_horas, duracion_texto,
            precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
            imagen_url, imagen, imagen2, url,
@@ -1149,17 +1121,17 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            destacado, activo
          )
          VALUES (
-           $1, $2, $3, $4, $5, $6, $7::jsonb,
-           $8, $9, $10::numeric, $11,
-           $12::numeric, $13::numeric, $14::numeric, $15::numeric, $16,
-           $17, $18, $19, $20,
-           $21, $22, $23, $24, $25,
-           $26, $27, $28, $29, $30,
-           $31, $32, $33,
-           $34, $35, $36, $37,
-           $38, $39, $40, $41::jsonb,
-           $42::int, $43::int, $44::date, $45::date,
-           $46::boolean, $47::boolean
+           $1, $2, $3, $4,
+           $5, $6, $7::numeric, $8,
+           $9::numeric, $10::numeric, $11::numeric, $12::numeric, $13,
+           $14, $15, $16, $17,
+           $18, $19, $20, $21, $22,
+           $23, $24, $25, $26, $27,
+           $28, $29, $30,
+           $31, $32, $33, $34,
+           $35, $36, $37, $38::jsonb,
+           $39::int, $40::int, $41::date, $42::date,
+           $43::boolean, $44::boolean
          )
          RETURNING *`,
         [
@@ -1167,9 +1139,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           textoOpcional(body.clave),
           titulo,
           slugFinal,
-          textoOpcional(body.subtitulo),
-          body.descripcion ?? null,
-          JSON.stringify(temarioNorm),
           textoOpcional(body.modalidad) || 'Mixta',
           nivelNorm,
           normalizarNumero(body.duracion_horas, null),
@@ -1257,7 +1226,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       }
     }
 
-    const temarioNorm = body.temario !== undefined ? normalizarTemario(body.temario) : null;
     const activoNorm = normalizarBooleano(body.activo, null);
     const destacadoNorm = normalizarBooleano(body.destacado, null);
 
@@ -1320,60 +1288,54 @@ module.exports = function createCursosDiplomadosRouter(pool) {
              clave = COALESCE($2, clave),
              titulo = COALESCE(NULLIF($3, ''), titulo),
              slug = COALESCE(NULLIF($4, ''), slug),
-             subtitulo = COALESCE($5, subtitulo),
-             descripcion = COALESCE($6, descripcion),
-             temario = COALESCE($7::jsonb, temario),
-             modalidad = COALESCE(NULLIF($8, ''), modalidad),
-             nivel = COALESCE($9, nivel),
-             duracion_horas = COALESCE($10::numeric, duracion_horas),
-             duracion_texto = COALESCE($11, duracion_texto),
-             precio = $12::numeric,
-             precio_autodidacta = $13::numeric,
-             precio_1x1 = $14::numeric,
-             precio_grupal = $15::numeric,
-             moneda = COALESCE(NULLIF($16, ''), moneda),
-             imagen_url = $17,
-             imagen = $18,
-             imagen2 = $19,
-             url = $20,
-             instructor_nombre = $21,
-             docente = $22,
-             foto_docente = $23,
-             url_docente = $24,
-             descripcion_docente = $25,
-             catalogo = $26,
-             main_content = $27,
-             introduccion = $28,
-             estructura = $29,
-             aprendizajes = $30,
-             metodologia = $31,
-             perfil_participante = $32,
-             faq = $33,
-             fecha_texto = $34,
-             meses_texto = $35,
-             horas_texto = $36,
-             clases_texto = $37,
-             certificado = $38,
-             dc3 = $39,
-             descripcion_larga = $40,
-             meta = $41::jsonb,
-             json_id = $42::int,
-             cupo_maximo = COALESCE($43::int, cupo_maximo),
-             fecha_inicio = COALESCE($44::date, fecha_inicio),
-             fecha_fin = COALESCE($45::date, fecha_fin),
-             destacado = COALESCE($46::boolean, destacado),
-             activo = COALESCE($47::boolean, activo),
+             modalidad = COALESCE(NULLIF($5, ''), modalidad),
+             nivel = COALESCE($6, nivel),
+             duracion_horas = COALESCE($7::numeric, duracion_horas),
+             duracion_texto = COALESCE($8, duracion_texto),
+             precio = $9::numeric,
+             precio_autodidacta = $10::numeric,
+             precio_1x1 = $11::numeric,
+             precio_grupal = $12::numeric,
+             moneda = COALESCE(NULLIF($13, ''), moneda),
+             imagen_url = $14,
+             imagen = $15,
+             imagen2 = $16,
+             url = $17,
+             instructor_nombre = $18,
+             docente = $19,
+             foto_docente = $20,
+             url_docente = $21,
+             descripcion_docente = $22,
+             catalogo = $23,
+             main_content = $24,
+             introduccion = $25,
+             estructura = $26,
+             aprendizajes = $27,
+             metodologia = $28,
+             perfil_participante = $29,
+             faq = $30,
+             fecha_texto = $31,
+             meses_texto = $32,
+             horas_texto = $33,
+             clases_texto = $34,
+             certificado = $35,
+             dc3 = $36,
+             descripcion_larga = $37,
+             meta = $38::jsonb,
+             json_id = $39::int,
+             cupo_maximo = COALESCE($40::int, cupo_maximo),
+             fecha_inicio = COALESCE($41::date, fecha_inicio),
+             fecha_fin = COALESCE($42::date, fecha_fin),
+             destacado = COALESCE($43::boolean, destacado),
+             activo = COALESCE($44::boolean, activo),
              updated_at = NOW()
-         WHERE curso_id = $48::uuid
+         WHERE curso_id = $45::uuid
          RETURNING *`,
         [
           tipoNorm,
           body.clave !== undefined ? textoOpcional(body.clave) : null,
           body.titulo !== undefined && body.titulo !== null ? String(body.titulo).trim() : null,
           body.slug !== undefined && body.slug !== null ? generarSlug(body.slug) : null,
-          body.subtitulo !== undefined ? textoOpcional(body.subtitulo) : null,
-          body.descripcion !== undefined ? body.descripcion : null,
-          temarioNorm ? JSON.stringify(temarioNorm) : null,
           body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
           nivelNorm,
           normalizarNumero(body.duracion_horas, null),
