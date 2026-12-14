@@ -26,7 +26,13 @@ function normalizarTipo(tipo) {
   const limpio = tipo.trim().toLowerCase();
   if (limpio === 'curso') return 'Curso';
   if (limpio === 'diplomado') return 'Diplomado';
-  if (limpio === 'mini curso' || limpio === 'minicurso' || limpio === 'mini_curso' || limpio === 'micro curso' || limpio === 'microcurso') {
+  if (
+    limpio === 'mini curso' ||
+    limpio === 'minicurso' ||
+    limpio === 'mini_curso' ||
+    limpio === 'micro curso' ||
+    limpio === 'microcurso'
+  ) {
     return 'Mini Curso';
   }
   return null;
@@ -51,7 +57,8 @@ function generarSlug(texto) {
 function limpiarTextoJson(val) {
   if (val === undefined || val === null) return null;
   if (typeof val !== 'string') return String(val);
-  return val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  const limpio = val.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  return limpio === '' ? null : limpio;
 }
 
 function textoOpcional(val) {
@@ -90,7 +97,20 @@ function normalizarFecha(val) {
   if (val === undefined || val === null) return null;
   const s = String(val).trim();
   if (!s) return null;
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+  const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return isoMatch ? isoMatch[1] : null;
+}
+
+function normalizarTimestamp(val) {
+  if (val === undefined || val === null || String(val).trim() === '') return null;
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function normalizarUuid(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  return UUID_REGEX.test(s) ? s : null;
 }
 
 function normalizarMeta(meta) {
@@ -115,10 +135,10 @@ function resolverMatrizPrecios(body = {}, existente = null) {
     : 0;
   const unoExistente = existente
     ? (normalizarNumero(existente.precio_1x1, null) ?? baseExistente)
-    : null;
+    : 0;
   const grupalExistente = existente
     ? (normalizarNumero(existente.precio_grupal, null) ?? baseExistente)
-    : null;
+    : 0;
 
   const precioInput = normalizarNumero(body.precio, null);
   const autoInput = normalizarNumero(body.precio_autodidacta, null);
@@ -128,7 +148,10 @@ function resolverMatrizPrecios(body = {}, existente = null) {
   const precioAutodidacta = autoInput ?? precioInput ?? (existente ? baseExistente : 0);
   const precio1x1 = unoInput ?? (existente ? unoExistente : precioAutodidacta);
   const precioGrupal = grupalInput ?? (existente ? grupalExistente : precioAutodidacta);
-  const precio = precioInput ?? autoInput ?? (existente ? (normalizarNumero(existente.precio, null) ?? precioAutodidacta) : precioAutodidacta);
+  const precio =
+    precioInput ??
+    autoInput ??
+    (existente ? (normalizarNumero(existente.precio, null) ?? precioAutodidacta) : precioAutodidacta);
 
   return {
     precio,
@@ -225,55 +248,62 @@ async function subirArchivoAGitHub({ filePath, buffer, message }) {
   return res.json();
 }
 
-function formatearPrecioJson(row) {
-  const val = row.precio ?? row.precio_autodidacta;
-  if (val === null || val === undefined || val === '') return '';
-  const num = Number(val);
-  if (!Number.isFinite(num)) return String(val);
-  const moneda = (row.moneda || 'MXN').toUpperCase();
-  return `${num.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${moneda}`;
-}
-
-function mapearRegistroAJsonFrontend(row, indexFallback) {
-  const metaRaw = normalizarMeta(row.meta);
-  const metaOrdenado = {
-    title: metaRaw.title || row.titulo || '',
-    description: metaRaw.description || row.descripcion_larga || '',
-    keywords: metaRaw.keywords || ''
+function mapearRegistroAJsonStrict(row) {
+  const numOrNull = (v, dec = null) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return dec !== null ? Number(n.toFixed(dec)) : n;
   };
-  for (const [k, v] of Object.entries(metaRaw)) {
-    if (!(k in metaOrdenado)) metaOrdenado[k] = v;
-  }
 
   return {
-    id: row.json_id ?? indexFallback,
-    activo: row.activo ? 1 : 0,
-    catalogo: row.catalogo ?? '',
-    titulo: row.titulo ?? '',
-    mainContent: row.main_content ?? '',
-    "introducción": row.introduccion ?? '',
-    estructura: row.estructura ?? '',
-    aprendizajes: row.aprendizajes ?? '',
-    "metodología": row.metodologia ?? '',
-    perfil_participante: row.perfil_participante ?? '',
-    faq: row.faq ?? '',
-    fecha: row.fecha_texto ?? '',
-    precio: formatearPrecioJson(row),
-    meses: row.meses_texto ?? '',
-    horas: row.horas_texto ?? (row.duracion_horas ? `${row.duracion_horas} horas` : ''),
-    clases: row.clases_texto ?? '',
+    curso_id: row.curso_id ?? null,
+    tipo: row.tipo ?? null,
+    clave: row.clave ?? null,
+    titulo: row.titulo ?? null,
+    slug: row.slug ?? null,
     modalidad: row.modalidad ?? 'Mixta',
-    certificado: row.certificado ?? '',
-    dc3: row.dc3 ?? 'No',
-    docente: row.docente ?? row.instructor_nombre ?? '',
-    foto_docente: row.foto_docente ?? '',
-    url_docente: row.url_docente ?? '#',
-    descripcion_docente: row.descripcion_docente ?? '',
-    imagen: row.imagen ?? row.imagen_url ?? '',
-    imagen2: row.imagen2 ?? '',
-    url: row.url ?? '#',
-    descripcion_larga: row.descripcion_larga ?? '',
-    meta: metaOrdenado
+    duracion_horas: numOrNull(row.duracion_horas, 1),
+    duracion_texto: row.duracion_texto ?? null,
+    precio: numOrNull(row.precio, 2) ?? 0,
+    moneda: row.moneda ?? 'MXN',
+    imagen_url: row.imagen_url ?? null,
+    instructor_nombre: row.instructor_nombre ?? null,
+    cupo_maximo: numOrNull(row.cupo_maximo, null),
+    fecha_inicio: normalizarFecha(row.fecha_inicio),
+    fecha_fin: normalizarFecha(row.fecha_fin),
+    destacado: Boolean(row.destacado),
+    activo: row.activo === undefined || row.activo === null ? true : Boolean(row.activo),
+    created_at: normalizarTimestamp(row.created_at),
+    updated_at: normalizarTimestamp(row.updated_at),
+    nivel: row.nivel ?? 'Foundation',
+    precio_autodidacta: numOrNull(row.precio_autodidacta, 2) ?? 0,
+    precio_1x1: numOrNull(row.precio_1x1, 2) ?? 0,
+    precio_grupal: numOrNull(row.precio_grupal, 2) ?? 0,
+    json_id: numOrNull(row.json_id, null),
+    catalogo: row.catalogo ?? null,
+    main_content: row.main_content ?? null,
+    introduccion: row.introduccion ?? null,
+    estructura: row.estructura ?? null,
+    aprendizajes: row.aprendizajes ?? null,
+    metodologia: row.metodologia ?? null,
+    perfil_participante: row.perfil_participante ?? null,
+    faq: row.faq ?? null,
+    fecha_texto: row.fecha_texto ?? null,
+    meses_texto: row.meses_texto ?? null,
+    horas_texto: row.horas_texto ?? null,
+    clases_texto: row.clases_texto ?? null,
+    certificado: row.certificado ?? null,
+    dc3: row.dc3 ?? null,
+    docente: row.docente ?? null,
+    foto_docente: row.foto_docente ?? null,
+    url_docente: row.url_docente ?? null,
+    descripcion_docente: row.descripcion_docente ?? null,
+    imagen: row.imagen ?? null,
+    imagen2: row.imagen2 ?? null,
+    url: row.url ?? null,
+    descripcion_larga: row.descripcion_larga ?? null,
+    meta: normalizarMeta(row.meta)
   };
 }
 
@@ -390,7 +420,7 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
 
-  // 1. CATÁLOGO (sin columnas eliminadas: subtitulo, descripcion, temario)
+  // 1. CATÁLOGO
   async function listarCursos(req, res) {
     const { tipo = '', nivel = '', q = '', activo = '' } = req.query || {};
     const condiciones = [];
@@ -472,7 +502,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   router.get('/', listarCursos);
   router.get('/list', listarCursos);
 
-  // 1B. IMPORTAR DESDE JSON (alineado a tabla definitiva sin subtitulo, descripcion ni temario)
+  // 1B. IMPORTAR DESDE JSON (FORMATO ESTRICTO DE BASE DE DATOS)
   async function importarCursosDesdeJson(req, res) {
     const body = req.body || {};
     let cursos = Array.isArray(body)
@@ -507,144 +537,192 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const procesados = [];
 
       for (const item of cursos) {
-        const jsonId = normalizarNumero(item.id ?? item.json_id, null);
         const titulo = limpiarTextoJson(item.titulo);
         if (!titulo) continue;
 
+        const cursoId = normalizarUuid(item.curso_id);
         const tipoNorm = normalizarTipo(item.tipo) || 'Curso';
-        const nivelNorm = normalizarNivel(item.nivel, 'Foundation') || 'Foundation';
-        const precios = resolverMatrizPrecios(item, null);
-        const horasNum = normalizarNumero(item.duracion_horas, null) ?? extraerHoras(item.horas);
-        const docente = limpiarTextoJson(item.docente ?? item.instructor_nombre);
-        const imagen = limpiarTextoJson(item.imagen ?? item.imagen_url);
+        const clave = limpiarTextoJson(item.clave);
         const slugBase = item.slug ? generarSlug(item.slug) : generarSlug(titulo);
-        const slugFinal = jsonId ? `${slugBase}-${jsonId}` : `${slugBase}-${Date.now().toString().slice(-4)}`;
-        const duracionTexto =
-          limpiarTextoJson(item.duracion_texto)
-          || [limpiarTextoJson(item.horas), limpiarTextoJson(item.clases), limpiarTextoJson(item.meses)]
-            .filter(Boolean)
-            .join(' · ')
-          || null;
+        const jsonId = normalizarNumero(item.json_id, null);
+        const slugFinal = slugBase || (jsonId ? `${generarSlug(titulo)}-${jsonId}` : `${generarSlug(titulo)}-${Date.now().toString().slice(-4)}`);
+        const modalidad = limpiarTextoJson(item.modalidad) || 'Mixta';
+        const horasNum = normalizarNumero(item.duracion_horas, null) ?? extraerHoras(item.horas_texto);
+        const duracionTexto = limpiarTextoJson(item.duracion_texto);
+        const precios = resolverMatrizPrecios(item, null);
+        const moneda = limpiarTextoJson(item.moneda)?.toUpperCase() || 'MXN';
+        const imagenUrl = limpiarTextoJson(item.imagen_url);
+        const instructorNombre = limpiarTextoJson(item.instructor_nombre);
+        const cupoMaximo = normalizarNumero(item.cupo_maximo, null);
+        const fechaInicio = normalizarFecha(item.fecha_inicio);
+        const fechaFin = normalizarFecha(item.fecha_fin);
+        const destacado = normalizarBooleano(item.destacado, false);
+        const activo = normalizarBooleano(item.activo, true);
+        const createdAt = normalizarTimestamp(item.created_at);
+        const updatedAt = normalizarTimestamp(item.updated_at);
+        const nivelNorm = normalizarNivel(item.nivel, 'Foundation') || 'Foundation';
         const metaObj = normalizarMeta(item.meta);
 
-        const { rows } = await client.query(
-          `INSERT INTO public.cursos_diplomados (
-             json_id, tipo, clave, titulo, slug,
-             modalidad, nivel, duracion_horas, duracion_texto,
-             precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
-             imagen_url, imagen, imagen2, url,
-             instructor_nombre, docente, foto_docente, url_docente, descripcion_docente,
-             catalogo, main_content, introduccion, estructura, aprendizajes,
-             metodologia, perfil_participante, faq,
-             fecha_texto, meses_texto, horas_texto, clases_texto,
-             certificado, dc3, descripcion_larga, meta,
-             cupo_maximo, fecha_inicio, fecha_fin, destacado, activo, updated_at
-           )
-           VALUES (
-             $1::int, $2, $3, $4, $5,
-             $6, $7, $8::numeric, $9,
-             $10::numeric, $11::numeric, $12::numeric, $13::numeric, $14,
-             $15, $16, $17, $18,
-             $19, $20, $21, $22, $23,
-             $24, $25, $26, $27, $28,
-             $29, $30, $31,
-             $32, $33, $34, $35,
-             $36, $37, $38, $39::jsonb,
-             $40::int, $41::date, $42::date, $43::boolean, $44::boolean, NOW()
-           )
-           ON CONFLICT (json_id) WHERE json_id IS NOT NULL
-           DO UPDATE SET
-             tipo = EXCLUDED.tipo,
-             clave = COALESCE(EXCLUDED.clave, public.cursos_diplomados.clave),
-             titulo = EXCLUDED.titulo,
-             slug = EXCLUDED.slug,
-             modalidad = EXCLUDED.modalidad,
-             nivel = EXCLUDED.nivel,
-             duracion_horas = COALESCE(EXCLUDED.duracion_horas, public.cursos_diplomados.duracion_horas),
-             duracion_texto = COALESCE(EXCLUDED.duracion_texto, public.cursos_diplomados.duracion_texto),
-             precio = EXCLUDED.precio,
-             precio_autodidacta = EXCLUDED.precio_autodidacta,
-             precio_1x1 = EXCLUDED.precio_1x1,
-             precio_grupal = EXCLUDED.precio_grupal,
-             moneda = EXCLUDED.moneda,
-             imagen_url = EXCLUDED.imagen_url,
-             imagen = EXCLUDED.imagen,
-             imagen2 = EXCLUDED.imagen2,
-             url = EXCLUDED.url,
-             instructor_nombre = EXCLUDED.instructor_nombre,
-             docente = EXCLUDED.docente,
-             foto_docente = EXCLUDED.foto_docente,
-             url_docente = EXCLUDED.url_docente,
-             descripcion_docente = EXCLUDED.descripcion_docente,
-             catalogo = EXCLUDED.catalogo,
-             main_content = EXCLUDED.main_content,
-             introduccion = EXCLUDED.introduccion,
-             estructura = EXCLUDED.estructura,
-             aprendizajes = EXCLUDED.aprendizajes,
-             metodologia = EXCLUDED.metodologia,
-             perfil_participante = EXCLUDED.perfil_participante,
-             faq = EXCLUDED.faq,
-             fecha_texto = EXCLUDED.fecha_texto,
-             meses_texto = EXCLUDED.meses_texto,
-             horas_texto = EXCLUDED.horas_texto,
-             clases_texto = EXCLUDED.clases_texto,
-             certificado = EXCLUDED.certificado,
-             dc3 = EXCLUDED.dc3,
-             descripcion_larga = EXCLUDED.descripcion_larga,
-             meta = EXCLUDED.meta,
-             activo = EXCLUDED.activo,
-             updated_at = NOW()
-           RETURNING curso_id, json_id, titulo, slug, activo`,
-          [
-            jsonId,
-            tipoNorm,
-            limpiarTextoJson(item.clave) || (jsonId ? `CUR-${String(jsonId).padStart(3, '0')}` : null),
-            titulo,
-            slugFinal,
-            limpiarTextoJson(item.modalidad) || 'Mixta',
-            nivelNorm,
-            horasNum,
-            duracionTexto,
-            precios.precio,
-            precios.precio_autodidacta,
-            precios.precio_1x1,
-            precios.precio_grupal,
-            limpiarTextoJson(item.moneda)?.toUpperCase() || 'MXN',
-            imagen,
-            imagen,
-            limpiarTextoJson(item.imagen2),
-            limpiarTextoJson(item.url),
-            docente,
-            docente,
-            limpiarTextoJson(item.foto_docente),
-            limpiarTextoJson(item.url_docente),
-            limpiarTextoJson(item.descripcion_docente),
-            limpiarTextoJson(item.catalogo),
-            limpiarTextoJson(item.mainContent ?? item.main_content),
-            limpiarTextoJson(item['introducción'] ?? item.introduccion),
-            limpiarTextoJson(item.estructura),
-            limpiarTextoJson(item.aprendizajes),
-            limpiarTextoJson(item['metodología'] ?? item.metodologia),
-            limpiarTextoJson(item.perfil_participante),
-            limpiarTextoJson(item.faq),
-            limpiarTextoJson(item.fecha ?? item.fecha_texto),
-            limpiarTextoJson(item.meses ?? item.meses_texto),
-            limpiarTextoJson(item.horas ?? item.horas_texto),
-            limpiarTextoJson(item.clases ?? item.clases_texto),
-            limpiarTextoJson(item.certificado),
-            limpiarTextoJson(item.dc3),
-            limpiarTextoJson(item.descripcion_larga),
-            JSON.stringify(metaObj),
-            normalizarNumero(item.cupo_maximo, null),
-            normalizarFecha(item.fecha_inicio),
-            normalizarFecha(item.fecha_fin),
-            normalizarBooleano(item.destacado, false),
-            normalizarBooleano(item.activo, true)
-          ]
-        );
+        let rows = [];
+        if (cursoId) {
+          const resUpsertUuid = await client.query(
+            `INSERT INTO public.cursos_diplomados (
+               curso_id, tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
+               precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+               destacado, activo, created_at, updated_at, nivel,
+               precio_autodidacta, precio_1x1, precio_grupal, json_id,
+               catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
+               perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
+               certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
+               imagen, imagen2, url, descripcion_larga, meta
+             )
+             VALUES (
+               $1::uuid, $2, $3, $4, $5, $6, $7::numeric, $8,
+               $9::numeric, $10, $11, $12, $13::int, $14::date, $15::date,
+               $16::boolean, $17::boolean, COALESCE($18::timestamptz, NOW()), COALESCE($19::timestamptz, NOW()), $20,
+               $21::numeric, $22::numeric, $23::numeric, $24::int,
+               $25, $26, $27, $28, $29, $30,
+               $31, $32, $33, $34, $35, $36,
+               $37, $38, $39, $40, $41, $42,
+               $43, $44, $45, $46, $47::jsonb
+             )
+             ON CONFLICT (curso_id)
+             DO UPDATE SET
+               tipo = EXCLUDED.tipo,
+               clave = EXCLUDED.clave,
+               titulo = EXCLUDED.titulo,
+               slug = EXCLUDED.slug,
+               modalidad = EXCLUDED.modalidad,
+               duracion_horas = EXCLUDED.duracion_horas,
+               duracion_texto = EXCLUDED.duracion_texto,
+               precio = EXCLUDED.precio,
+               moneda = EXCLUDED.moneda,
+               imagen_url = EXCLUDED.imagen_url,
+               instructor_nombre = EXCLUDED.instructor_nombre,
+               cupo_maximo = EXCLUDED.cupo_maximo,
+               fecha_inicio = EXCLUDED.fecha_inicio,
+               fecha_fin = EXCLUDED.fecha_fin,
+               destacado = EXCLUDED.destacado,
+               activo = EXCLUDED.activo,
+               updated_at = COALESCE(EXCLUDED.updated_at, NOW()),
+               nivel = EXCLUDED.nivel,
+               precio_autodidacta = EXCLUDED.precio_autodidacta,
+               precio_1x1 = EXCLUDED.precio_1x1,
+               precio_grupal = EXCLUDED.precio_grupal,
+               json_id = EXCLUDED.json_id,
+               catalogo = EXCLUDED.catalogo,
+               main_content = EXCLUDED.main_content,
+               introduccion = EXCLUDED.introduccion,
+               estructura = EXCLUDED.estructura,
+               aprendizajes = EXCLUDED.aprendizajes,
+               metodologia = EXCLUDED.metodologia,
+               perfil_participante = EXCLUDED.perfil_participante,
+               faq = EXCLUDED.faq,
+               fecha_texto = EXCLUDED.fecha_texto,
+               meses_texto = EXCLUDED.meses_texto,
+               horas_texto = EXCLUDED.horas_texto,
+               clases_texto = EXCLUDED.clases_texto,
+               certificado = EXCLUDED.certificado,
+               dc3 = EXCLUDED.dc3,
+               docente = EXCLUDED.docente,
+               foto_docente = EXCLUDED.foto_docente,
+               url_docente = EXCLUDED.url_docente,
+               descripcion_docente = EXCLUDED.descripcion_docente,
+               imagen = EXCLUDED.imagen,
+               imagen2 = EXCLUDED.imagen2,
+               url = EXCLUDED.url,
+               descripcion_larga = EXCLUDED.descripcion_larga,
+               meta = EXCLUDED.meta
+             RETURNING *`,
+            [
+              cursoId, tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
+              precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
+              destacado, activo, createdAt, updatedAt, nivelNorm,
+              precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
+              limpiarTextoJson(item.catalogo),
+              limpiarTextoJson(item.main_content),
+              limpiarTextoJson(item.introduccion),
+              limpiarTextoJson(item.estructura),
+              limpiarTextoJson(item.aprendizajes),
+              limpiarTextoJson(item.metodologia),
+              limpiarTextoJson(item.perfil_participante),
+              limpiarTextoJson(item.faq),
+              limpiarTextoJson(item.fecha_texto),
+              limpiarTextoJson(item.meses_texto),
+              limpiarTextoJson(item.horas_texto),
+              limpiarTextoJson(item.clases_texto),
+              limpiarTextoJson(item.certificado),
+              limpiarTextoJson(item.dc3),
+              limpiarTextoJson(item.docente),
+              limpiarTextoJson(item.foto_docente),
+              limpiarTextoJson(item.url_docente),
+              limpiarTextoJson(item.descripcion_docente),
+              limpiarTextoJson(item.imagen),
+              limpiarTextoJson(item.imagen2),
+              limpiarTextoJson(item.url),
+              limpiarTextoJson(item.descripcion_larga),
+              JSON.stringify(metaObj)
+            ]
+          );
+          rows = resUpsertUuid.rows;
+        } else {
+          const resInsert = await client.query(
+            `INSERT INTO public.cursos_diplomados (
+               tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
+               precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+               destacado, activo, created_at, updated_at, nivel,
+               precio_autodidacta, precio_1x1, precio_grupal, json_id,
+               catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
+               perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
+               certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
+               imagen, imagen2, url, descripcion_larga, meta
+             )
+             VALUES (
+               $1, $2, $3, $4, $5, $6::numeric, $7,
+               $8::numeric, $9, $10, $11, $12::int, $13::date, $14::date,
+               $15::boolean, $16::boolean, COALESCE($17::timestamptz, NOW()), COALESCE($18::timestamptz, NOW()), $19,
+               $20::numeric, $21::numeric, $22::numeric, $23::int,
+               $24, $25, $26, $27, $28, $29,
+               $30, $31, $32, $33, $34, $35,
+               $36, $37, $38, $39, $40, $41,
+               $42, $43, $44, $45, $46::jsonb
+             )
+             RETURNING *`,
+            [
+              tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
+              precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
+              destacado, activo, createdAt, updatedAt, nivelNorm,
+              precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
+              limpiarTextoJson(item.catalogo),
+              limpiarTextoJson(item.main_content),
+              limpiarTextoJson(item.introduccion),
+              limpiarTextoJson(item.estructura),
+              limpiarTextoJson(item.aprendizajes),
+              limpiarTextoJson(item.metodologia),
+              limpiarTextoJson(item.perfil_participante),
+              limpiarTextoJson(item.faq),
+              limpiarTextoJson(item.fecha_texto),
+              limpiarTextoJson(item.meses_texto),
+              limpiarTextoJson(item.horas_texto),
+              limpiarTextoJson(item.clases_texto),
+              limpiarTextoJson(item.certificado),
+              limpiarTextoJson(item.dc3),
+              limpiarTextoJson(item.docente),
+              limpiarTextoJson(item.foto_docente),
+              limpiarTextoJson(item.url_docente),
+              limpiarTextoJson(item.descripcion_docente),
+              limpiarTextoJson(item.imagen),
+              limpiarTextoJson(item.imagen2),
+              limpiarTextoJson(item.url),
+              limpiarTextoJson(item.descripcion_larga),
+              JSON.stringify(metaObj)
+            ]
+          );
+          rows = resInsert.rows;
+        }
 
         if (rows.length) {
-          procesados.push(rows[0]);
+          procesados.push(mapearRegistroAJsonStrict(rows[0]));
         }
       }
 
@@ -664,8 +742,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   router.post('/importar-json', importarCursosDesdeJson);
 
-  // 1B-2. EXPORTAR SQL A DOS JSON SEPARADOS (cursos/cursos.json y diplomados/diplomados.json)
-  // Sobrescribe desde cero cada archivo (flag 'w' en disco local y SHA completo en GitHub) para evitar duplicados.
+  // 1B-2. EXPORTAR SQL A DOS JSON SEPARADOS (FORMATO ESTRICTO DE BASE DE DATOS)
   async function generarArchivosJsonSeparados(req, res) {
     try {
       const { rows } = await pool.query(
@@ -680,12 +757,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         return t === 'Curso' || t === 'Mini Curso';
       });
 
-      const diplomadosJson = diplomadosRows.map((row, idx) =>
-        mapearRegistroAJsonFrontend(row, idx + 1)
-      );
-      const cursosJson = cursosRows.map((row, idx) =>
-        mapearRegistroAJsonFrontend(row, idx + 1)
-      );
+      const diplomadosJson = diplomadosRows.map(mapearRegistroAJsonStrict);
+      const cursosJson = cursosRows.map(mapearRegistroAJsonStrict);
 
       const contenidoCursos = JSON.stringify(cursosJson, null, 2);
       const contenidoDiplomados = JSON.stringify(diplomadosJson, null, 2);
@@ -705,19 +778,19 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         await subirArchivoAGitHub({
           filePath: 'cursos/cursos.json',
           buffer: Buffer.from(contenidoCursos, 'utf8'),
-          message: 'chore(cursos): regenerar cursos/cursos.json limpio desde SQL'
+          message: 'chore(cursos): regenerar cursos/cursos.json en formato estricto de BD'
         });
         await subirArchivoAGitHub({
           filePath: 'diplomados/diplomados.json',
           buffer: Buffer.from(contenidoDiplomados, 'utf8'),
-          message: 'chore(diplomados): regenerar diplomados/diplomados.json limpio desde SQL'
+          message: 'chore(diplomados): regenerar diplomados/diplomados.json en formato estricto de BD'
         });
         githubSincronizado = true;
       }
 
       return res.json({
         ok: true,
-        mensaje: 'Archivos JSON regenerados desde cero sin duplicados.',
+        mensaje: 'Archivos JSON regenerados en formato estricto de base de datos.',
         github_sincronizado: githubSincronizado,
         archivos: {
           cursos: {
@@ -1212,8 +1285,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       });
     }
 
-    const emitirConstancia = normalizarBooleano(body.emitir_constancia, false)
-      || body.estatus === 'constancia_emitida';
+    const emitirConstancia =
+      normalizarBooleano(body.emitir_constancia, false) || body.estatus === 'constancia_emitida';
 
     try {
       const { rows } = await pool.query(
