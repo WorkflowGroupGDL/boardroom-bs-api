@@ -1012,36 +1012,54 @@ function buildRssXml({ title, link, description, rows, detailPage, idField }) {
 // --- RUTAS RSS (colocar antes de rutas /:slug o /:id) ---
 app.get('/api/noticias/rss', async (req, res) => {
   try {
-    const { rows } = await pool.query('SELECT * FROM noticias ORDER BY fecha_publicacion DESC NULLS LAST, id DESC LIMIT 50');
+    const { rows } = await pool.query(`
+      SELECT *
+      FROM noticias
+      WHERE status = 'published'
+      ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+      LIMIT 50
+    `);
+
     const xml = buildRssXml({
       title: 'Noticias — Boardroom Business School',
       link: 'https://boardroom-business.school/noticias.html',
       description: 'Noticias, anuncios y actualidad directiva de Boardroom Business School.',
       rows,
       detailPage: 'noticia-detalle.html',
-      idField: 'noticia_id',
+      idField: 'id', // cámbialo a 'slug' si noticia-detalle.html usa ?slug=...
     });
+
     res.set('Content-Type', 'application/rss+xml; charset=utf-8');
     res.send(xml);
   } catch (err) {
+    console.error('Error generando RSS de noticias:', err);
     res.status(500).send('Error generando RSS de noticias');
   }
 });
 
 app.get('/api/newsletters/rss', async (req, res) => {
   try {
-    const { rows } = await pool.query('SELECT * FROM newsletters ORDER BY fecha_publicacion DESC NULLS LAST, id DESC LIMIT 50');
+    const { rows } = await pool.query(`
+      SELECT *
+      FROM newsletters
+      WHERE status = 'published'
+      ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+      LIMIT 50
+    `);
+
     const xml = buildRssXml({
       title: 'Newsletters — Boardroom Business School',
       link: 'https://boardroom-business.school/newsletters.html',
       description: 'Ediciones editoriales, insights directivos y newsletters de Boardroom Business School.',
       rows,
       detailPage: 'newsletter-detalle.html',
-      idField: 'newsletter_id',
+      idField: 'id', // cámbialo a 'slug' si newsletter-detalle.html usa ?slug=...
     });
+
     res.set('Content-Type', 'application/rss+xml; charset=utf-8');
     res.send(xml);
   } catch (err) {
+    console.error('Error generando RSS de newsletters:', err);
     res.status(500).send('Error generando RSS de newsletters');
   }
 });
