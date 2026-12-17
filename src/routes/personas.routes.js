@@ -874,8 +874,15 @@ module.exports = function createPersonasRouter(pool) {
     const body = req.body || {};
     const nombre = limpiarTexto(body.nombre, 120);
     const apellidoPaterno = limpiarTexto(body.apellido_paterno, 120);
-    const planId = esUuid(body.plan_id) ? String(body.plan_id).trim() : null;
-    const cicloId = esUuid(body.ciclo_id) ? String(body.ciclo_id).trim() : null;
+    const planId = parseEnteroPositivo(body.plan_id);
+    const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
+
+
+    const parseEnteroPositivo = (val) => {
+      const n = Number(val);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    };
+
 
     if (!nombre || !apellidoPaterno || !planId) {
       return res.status(400).json({
@@ -885,7 +892,10 @@ module.exports = function createPersonasRouter(pool) {
     }
 
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
-    const codigoReferido = limpiarTexto(body.codigo_referido || body.utm_source, 120);
+    const codigoReferido = limpiarTexto(
+      body.codigo_referido || body.codigo_alianza || body.utm_source,
+      120
+    );
 
     const client = await pool.connect();
     try {
