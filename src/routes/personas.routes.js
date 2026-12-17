@@ -182,6 +182,118 @@ module.exports = function createPersonasRouter(pool) {
     return rows[0];
   }
 
+  async function ejecutarMatriculaPersona(personaIdRaw, body = {}, res) {
+    const personaId = String(personaIdRaw || '').trim();
+    if (!esUuid(personaId)) {
+      return res.status(400).json({ ok: false, error: 'persona_id inválido' });
+    }
+
+    const planId = esUuid(body.plan_id) ? String(body.plan_id).trim() : null;
+    const cicloId = esUuid(body.ciclo_id) ? String(body.ciclo_id).trim() : null;
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const pRes = await client.query(
+        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
+        [personaId]
+      );
+      if (!pRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
+      }
+
+      let alumno;
+      const aRes = await client.query(
+        `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
+        [personaId]
+      );
+
+      if (aRes.rows.length) {
+        alumno = aRes.rows[0];
+      } else {
+        const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
+        const insA = await client.query(
+          `INSERT INTO public.alumnos (
+             persona_id, matricula, grado_academico_previo, institucion_procedencia,
+             empresa_actual, puesto_actual, estatus_general
+           )
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo')
+           RETURNING *`,
+          [
+            personaId,
+            matricula,
+            limpiarTexto(body.grado_academico_previo, 120),
+            limpiarTexto(body.institucion_procedencia, 180),
+            limpiarTexto(body.empresa_actual, 180),
+            limpiarTexto(body.puesto_actual, 160)
+          ]
+        );
+        alumno = insA.rows[0];
+      }
+
+      await client.query(
+        `UPDATE public.personas
+         SET rol_principal = CASE WHEN rol_principal = 'docente' THEN 'alumno_docente' ELSE 'alumno' END,
+             updated_at = NOW()
+         WHERE persona_id = $1::uuid`,
+        [personaId]
+      );
+
+      let inscripcion = null;
+      if (planId) {
+        const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
+        const insP = await client.query(
+          `INSERT INTO public.inscripciones_programa (
+             alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
+           )
+           VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'activo', CURRENT_DATE, $5)
+           ON CONFLICT (alumno_id, plan_id)
+           DO UPDATE SET
+             ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
+             estatus = 'activo',
+             updated_at = NOW()
+           RETURNING *`,
+          [
+            alumno.alumno_id,
+            planId,
+            cicloId,
+            generacion,
+            limpiarTexto(body.utm_source || body.codigo_referido, 120)
+          ]
+        );
+        inscripcion = insP.rows[0];
+      }
+
+      await registrarBitacora(client, {
+        accion: 'matricular_persona',
+        entidad: 'alumnos',
+        registroId: alumno.alumno_id,
+        usuarioActor: body.usuario_actor,
+        detalle: { persona_id: personaId, plan_id: planId, inscripcion_id: inscripcion?.inscripcion_id || null }
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        ok: true,
+        data: {
+          alumno,
+          inscripcion
+        }
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      if (err.code === '23505') {
+        return res.status(409).json({ ok: false, error: 'Ya existe un registro duplicado de matrícula o inscripción' });
+      }
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  }
+
   // ==========================================================================
   // 1. RESUMEN DE DIRECTORIO (PERSONAS / ALUMNOS / DOCENTES)
   // ==========================================================================
@@ -853,7 +965,17 @@ module.exports = function createPersonasRouter(pool) {
   });
 
   // ==========================================================================
-  // 6. DETALLE Y ACTUALIZACIÓN POR PERSONA
+  // 6. MATRICULAR / PROMOVER A ALUMNO DESDE BODY (POST /api/personas/matricular)
+  // ==========================================================================
+
+  router.post('/matricular', async (req, res) => {
+    const body = req.body || {};
+    const personaId = body.persona_id || body.personaId;
+    return ejecutarMatriculaPersona(personaId, body, res);
+  });
+
+  // ==========================================================================
+  // 7. DETALLE Y ACTUALIZACIÓN POR PERSONA
   // ==========================================================================
 
   router.get('/:personaId', async (req, res) => {
@@ -1045,120 +1167,12 @@ module.exports = function createPersonasRouter(pool) {
   });
 
   // ==========================================================================
-  // 7. MATRICULAR / PROMOVER A ALUMNO O DOCENTE DESDE PERSONA EXISTENTE
+  // 8. MATRICULAR / PROMOVER A ALUMNO DESDE RUTA CON :personaId
   // ==========================================================================
 
   router.post('/:personaId/matricular', async (req, res) => {
     const { personaId } = req.params;
-    if (!esUuid(personaId)) {
-      return res.status(400).json({ ok: false, error: 'personaId inválido' });
-    }
-
-    const body = req.body || {};
-    const planId = esUuid(body.plan_id) ? String(body.plan_id).trim() : null;
-    const cicloId = esUuid(body.ciclo_id) ? String(body.ciclo_id).trim() : null;
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      const pRes = await client.query(
-        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
-      );
-      if (!pRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-      }
-
-      let alumno;
-      const aRes = await client.query(
-        `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
-        [String(personaId).trim()]
-      );
-
-      if (aRes.rows.length) {
-        alumno = aRes.rows[0];
-      } else {
-        const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
-        const insA = await client.query(
-          `INSERT INTO public.alumnos (
-             persona_id, matricula, grado_academico_previo, institucion_procedencia,
-             empresa_actual, puesto_actual, estatus_general
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo')
-           RETURNING *`,
-          [
-            String(personaId).trim(),
-            matricula,
-            limpiarTexto(body.grado_academico_previo, 120),
-            limpiarTexto(body.institucion_procedencia, 180),
-            limpiarTexto(body.empresa_actual, 180),
-            limpiarTexto(body.puesto_actual, 160)
-          ]
-        );
-        alumno = insA.rows[0];
-      }
-
-      await client.query(
-        `UPDATE public.personas
-         SET rol_principal = CASE WHEN rol_principal = 'docente' THEN 'alumno_docente' ELSE 'alumno' END,
-             updated_at = NOW()
-         WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
-      );
-
-      let inscripcion = null;
-      if (planId) {
-        const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
-        const insP = await client.query(
-          `INSERT INTO public.inscripciones_programa (
-             alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
-           )
-           VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'activo', CURRENT_DATE, $5)
-           ON CONFLICT (alumno_id, plan_id)
-           DO UPDATE SET
-             ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
-             estatus = 'activo',
-             updated_at = NOW()
-           RETURNING *`,
-          [
-            alumno.alumno_id,
-            planId,
-            cicloId,
-            generacion,
-            limpiarTexto(body.utm_source || body.codigo_referido, 120)
-          ]
-        );
-        inscripcion = insP.rows[0];
-      }
-
-      await registrarBitacora(client, {
-        accion: 'matricular_persona',
-        entidad: 'alumnos',
-        registroId: alumno.alumno_id,
-        usuarioActor: body.usuario_actor,
-        detalle: { persona_id: personaId, plan_id: planId, inscripcion_id: inscripcion?.inscripcion_id || null }
-      });
-
-      await client.query('COMMIT');
-
-      return res.status(201).json({
-        ok: true,
-        data: {
-          alumno,
-          inscripcion
-        }
-      });
-    } catch (err) {
-      await client.query('ROLLBACK');
-      if (err.code === '23505') {
-        return res.status(409).json({ ok: false, error: 'Ya existe un registro duplicado de matrícula o inscripción' });
-      }
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
-    }
+    return ejecutarMatriculaPersona(personaId, req.body || {}, res);
   });
 
   router.post('/:personaId/asignar-docente', async (req, res) => {
