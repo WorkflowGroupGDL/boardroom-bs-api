@@ -379,7 +379,7 @@ module.exports = function createPersonasRouter(pool) {
     const cleanCodigo = limpiarTexto(codigoReferido || utmSource, 120);
     if (!cleanCodigo) return null;
 
-    const cleanCodigoAlianza = limpiarTexto(codigoAlianza, 120);
+    const cleanCodigoAlianza = limpiarTexto(codigoAlianza, 80);
     const ali = await resolverAliadoPorCodigo(client, cleanCodigo);
     // Evita violar NOT NULL en atribuciones_referido.aliado_id si el código no corresponde a un aliado registrado
     if (!ali || !ali.aliado_id) {
@@ -436,7 +436,7 @@ module.exports = function createPersonasRouter(pool) {
         origenCanal,
         limpiarTexto(utmSource, 120) || ali.codigo_canonico,
         limpiarTexto(utmMedium, 120),
-        limpiarTexto(utmCampaign, 160),
+        limpiarTexto(utmCampaign, 150),
         Math.max(1, Math.min(365, Math.round(normalizarNumero(vigenciaDias, 8)))),
         JSON.stringify(metadata || {})
       ]
@@ -1370,7 +1370,7 @@ module.exports = function createPersonasRouter(pool) {
       limpiarTexto(req.headers['x-referral-source'], 120) ||
       null;
 
-    const codigoReferidoLimpio = limpiarTexto(codigo_referido, 120);
+    const codigoReferidoLimpio = limpiarTexto(codigo_referido, 80);
 
     // Código único exclusivo para alianza_codigos (nunca cae desde utm_source; soporta respaldo en body.metadata)
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);

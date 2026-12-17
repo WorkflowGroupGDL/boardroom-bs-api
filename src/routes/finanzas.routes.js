@@ -285,7 +285,7 @@ module.exports = function createFinanzasRouter(pool) {
         pool.query(`
           SELECT
             COUNT(*)::int AS total_becas_catalogo,
-            COUNT(*) FILTER (WHERE activa = TRUE)::int AS becas_activas
+            COUNT(*) FILTER (WHERE activo = TRUE)::int AS becas_activas
           FROM public.becas_apoyos
         `),
         pool.query(`
@@ -386,7 +386,7 @@ module.exports = function createFinanzasRouter(pool) {
            FROM public.becas_alumno
            GROUP BY beca_id
          ) a ON a.beca_id = b.beca_id
-         ORDER BY b.activa DESC NULLS LAST, b.nombre_beca ASC`
+         ORDER BY b.activo DESC NULLS LAST, b.nombre_beca ASC`
       );
       return res.json({ ok: true, data: rows });
     } catch (err) {
@@ -412,16 +412,16 @@ module.exports = function createFinanzasRouter(pool) {
     const promedioMinimo = body.promedio_minimo !== undefined && String(body.promedio_minimo).trim() !== ''
       ? normalizarNumero(body.promedio_minimo, null)
       : null;
-    const activa = normalizarBooleano(body.activa, true);
+    const activo = normalizarBooleano(body.activo ?? body.activa, true);
 
     try {
       const { rows } = await pool.query(
         `INSERT INTO public.becas_apoyos (
-           clave_beca, nombre_beca, tipo_descuento, valor_descuento, promedio_minimo, activa
+           clave_beca, nombre_beca, tipo_descuento, valor_descuento, promedio_minimo, activo
          )
          VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6)
          RETURNING *`,
-        [claveBeca.toUpperCase(), nombreBeca, tipoDescuento, valorDescuento, promedioMinimo, activa]
+        [claveBeca.toUpperCase(), nombreBeca, tipoDescuento, valorDescuento, promedioMinimo, activo]
       );
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
