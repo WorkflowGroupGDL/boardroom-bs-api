@@ -313,7 +313,8 @@ module.exports = function createFinanzasRouter(pool) {
         }
       });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/resumen:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -328,7 +329,8 @@ module.exports = function createFinanzasRouter(pool) {
       );
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/conceptos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -364,7 +366,8 @@ module.exports = function createFinanzasRouter(pool) {
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe un concepto con esa clave_concepto' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/conceptos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -383,11 +386,12 @@ module.exports = function createFinanzasRouter(pool) {
            FROM public.becas_alumno
            GROUP BY beca_id
          ) a ON a.beca_id = b.beca_id
-         ORDER BY b.activa DESC, b.nombre_beca ASC`
+         ORDER BY b.activa DESC NULLS LAST, b.nombre_beca ASC`
       );
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/becas:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -424,7 +428,8 @@ module.exports = function createFinanzasRouter(pool) {
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe una beca con esa clave_beca' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/becas:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -547,7 +552,8 @@ module.exports = function createFinanzasRouter(pool) {
       });
     } catch (err) {
       await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/becas/asignar:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -619,7 +625,8 @@ module.exports = function createFinanzasRouter(pool) {
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/cargos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -746,7 +753,8 @@ module.exports = function createFinanzasRouter(pool) {
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
       await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/cargos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -849,7 +857,8 @@ module.exports = function createFinanzasRouter(pool) {
         }
       });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/estado-cuenta/:inscripcionId:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -913,7 +922,8 @@ module.exports = function createFinanzasRouter(pool) {
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/pagos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -1086,7 +1096,8 @@ module.exports = function createFinanzasRouter(pool) {
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/pagos:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -1157,7 +1168,8 @@ module.exports = function createFinanzasRouter(pool) {
       );
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/convenios:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -1236,7 +1248,8 @@ module.exports = function createFinanzasRouter(pool) {
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
       await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en POST /api/finanzas/convenios:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -1280,7 +1293,8 @@ module.exports = function createFinanzasRouter(pool) {
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      console.error('Error en GET /api/finanzas/morosidad:', err);
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
