@@ -5,12 +5,14 @@ const MAX_RETRY_WINDOW_MS = 72 * 60 * 60 * 1000;
 
 function normalizarCodigoAlianza(rawCodigo) {
   if (!rawCodigo || typeof rawCodigo !== 'string') return '';
-  const compact = rawCodigo.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const limpio = rawCodigo.trim().toUpperCase();
+  if (!limpio) return '';
+  const compact = limpio.replace(/[^A-Z0-9]/g, '');
   if (compact.startsWith('TRB') && compact.length >= 11) {
     const cuerpo = compact.slice(3);
     return `TRB-${cuerpo.slice(0, 4)}-${cuerpo.slice(4, 8)}`;
   }
-  return rawCodigo.trim().toUpperCase();
+  return limpio;
 }
 
 function firmarPayloadAlianza(rawBodyString, secret, timestampSec = Math.floor(Date.now() / 1000)) {
