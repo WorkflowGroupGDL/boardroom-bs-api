@@ -84,19 +84,24 @@ function validarRFC(rfc, tipoPersona) {
   return { ok: true, value: limpio };
 }
 
-function extraerCodigoAlianza({ codigo_alianza, codigo, utm_source }) {
+function extraerCodigoAlianza({ codigo_alianza, codigo, codigo_referido, utm_source }) {
   const candidatoDirecto =
-    (typeof codigo_alianza === 'string' && codigo_alianza.trim() ? codigo_alianza.trim() : null) ||
-    (typeof codigo === 'string' && codigo.trim() ? codigo.trim() : null);
+    limpiarTexto(codigo_alianza, 120) ||
+    limpiarTexto(codigo, 120) ||
+    limpiarTexto(codigo_referido, 120);
 
   if (candidatoDirecto) {
     const norm = normalizarCodigoAlianza(candidatoDirecto);
-    return norm || null;
+    return norm || candidatoDirecto.toUpperCase();
   }
 
-  if (typeof utm_source === 'string' && /^TRB-/i.test(utm_source.trim())) {
-    const norm = normalizarCodigoAlianza(utm_source.trim());
-    return norm || null;
+  const utm = limpiarTexto(utm_source, 120);
+  if (utm) {
+    const norm = normalizarCodigoAlianza(utm);
+    if (norm) return norm;
+    if (/^(TRB-|TRANTIA)/i.test(utm)) {
+      return utm.toUpperCase();
+    }
   }
 
   return null;
@@ -279,13 +284,17 @@ module.exports = function createPersonasRouter(pool) {
     const clean = limpiarTexto(codigoRaw, 120);
     if (!clean) return null;
 
+    const norm = normalizarCodigoAlianza(clean) || clean;
+
     const res = await client.query(
       `SELECT aliado_id, nombre_aliado, codigo_referido, estatus
        FROM public.aliados_comerciales
        WHERE UPPER(codigo_referido) = UPPER($1)
+          OR UPPER(codigo_referido) = UPPER($2)
           OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
+          OR (LOWER($2) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
        LIMIT 1`,
-      [clean]
+      [clean, norm]
     );
 
     if (res.rows.length) {
@@ -293,7 +302,7 @@ module.exports = function createPersonasRouter(pool) {
       return {
         aliado_id: ali.aliado_id,
         nombre_aliado: ali.nombre_aliado,
-        codigo_canonico: ali.codigo_referido,
+        codigo_canonico: ali.codigo_referido || norm,
         codigo_capturado: clean
       };
     }
@@ -301,9 +310,51 @@ module.exports = function createPersonasRouter(pool) {
     return {
       aliado_id: null,
       nombre_aliado: null,
-      codigo_canonico: clean,
+      codigo_canonico: norm,
       codigo_capturado: clean
     };
+  }
+
+  async function upsertAlianzaCodigo(client, {
+    codigo,
+    estado = 'canjeado',
+    escalonAplicado = null,
+    grupoTamano = 1,
+    programaCodigo = null,
+    cohorteCodigo = null,
+    inscripcionRefOpaco = null
+  }) {
+    const cod = limpiarTexto(codigo, 120);
+    if (!cod) return null;
+
+    const { rows } = await client.query(
+      `INSERT INTO public.alianza_codigos (
+         codigo, estado, escalon_aplicado, grupo_tamano, programa_codigo,
+         cohorte_codigo, inscripcion_ref_opaco, canjeado_en, updated_at
+       )
+       VALUES ($1, $2, $3::numeric, $4::int, $5, $6, $7, NOW(), NOW())
+       ON CONFLICT (codigo) DO UPDATE
+       SET estado = COALESCE(EXCLUDED.estado, public.alianza_codigos.estado),
+           escalon_aplicado = COALESCE(EXCLUDED.escalon_aplicado, public.alianza_codigos.escalon_aplicado),
+           grupo_tamano = COALESCE(EXCLUDED.grupo_tamano, public.alianza_codigos.grupo_tamano),
+           programa_codigo = COALESCE(EXCLUDED.programa_codigo, public.alianza_codigos.programa_codigo),
+           cohorte_codigo = COALESCE(EXCLUDED.cohorte_codigo, public.alianza_codigos.cohorte_codigo),
+           inscripcion_ref_opaco = COALESCE(EXCLUDED.inscripcion_ref_opaco, public.alianza_codigos.inscripcion_ref_opaco),
+           canjeado_en = COALESCE(public.alianza_codigos.canjeado_en, NOW()),
+           updated_at = NOW()
+       RETURNING *`,
+      [
+        cod,
+        estado,
+        escalonAplicado,
+        Math.max(1, Math.round(normalizarNumero(grupoTamano, 1))),
+        limpiarTexto(programaCodigo, 80),
+        limpiarTexto(cohorteCodigo, 80),
+        inscripcionRefOpaco ? String(inscripcionRefOpaco) : null
+      ]
+    );
+
+    return rows[0] || null;
   }
 
   async function registrarAtribucionSiAplica(client, {
@@ -315,7 +366,7 @@ module.exports = function createPersonasRouter(pool) {
     correoProspecto = null,
     nombreProspecto = null,
     programaCodigo = null,
-    origenCanal = 'codigo_manual',
+    origenCanal = 'enlace',
     utmSource = null,
     utmMedium = null,
     utmCampaign = null,
@@ -326,8 +377,6 @@ module.exports = function createPersonasRouter(pool) {
     if (!cleanCodigo) return null;
 
     const ali = await resolverAliadoPorCodigo(client, cleanCodigo);
-    if (!ali || !ali.aliado_id) return null;
-
     const pId = esUuid(personaId) ? String(personaId).trim() : null;
     const prId = esUuid(prospectoId) ? String(prospectoId).trim() : pId;
     const aId = esUuid(alumnoId) ? String(alumnoId).trim() : null;
@@ -365,18 +414,18 @@ module.exports = function createPersonasRouter(pool) {
        )
        RETURNING *`,
       [
-        ali.aliado_id,
+        ali?.aliado_id || null,
         pId,
         prId,
         aId,
         iId,
-        ali.codigo_canonico,
-        ali.codigo_capturado,
+        ali?.codigo_canonico || cleanCodigo,
+        ali?.codigo_capturado || cleanCodigo,
         email,
         limpiarTexto(nombreProspecto, 180),
         limpiarTexto(programaCodigo, 80),
         origenCanal,
-        limpiarTexto(utmSource, 120) || ali.codigo_canonico,
+        limpiarTexto(utmSource, 120) || ali?.codigo_canonico || cleanCodigo,
         limpiarTexto(utmMedium, 120),
         limpiarTexto(utmCampaign, 160),
         Math.max(1, Math.min(365, Math.round(normalizarNumero(vigenciaDias, 8)))),
@@ -727,14 +776,24 @@ module.exports = function createPersonasRouter(pool) {
             : 'prospecto');
 
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
-    const codigoReferido = limpiarTexto(body.codigo_referido || body.utm_source, 120);
+    const codigoReferido = limpiarTexto(
+      body.codigo_referido || body.codigo_alianza || body.codigo || body.utm_source,
+      120
+    );
+    const codigoAlianzaNorm = extraerCodigoAlianza({
+      codigo_alianza: body.codigo_alianza,
+      codigo: body.codigo,
+      codigo_referido: body.codigo_referido,
+      utm_source: body.utm_source
+    });
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
 
       const aliRes = codigoReferido ? await resolverAliadoPorCodigo(client, codigoReferido) : null;
-      const utmSourceFinal = aliRes?.codigo_canonico || codigoReferido || limpiarTexto(body.utm_source, 120);
+      const utmSourceFinal =
+        aliRes?.codigo_canonico || codigoAlianzaNorm || codigoReferido || limpiarTexto(body.utm_source, 120);
 
       const personaRes = await client.query(
         `INSERT INTO public.personas (
@@ -829,6 +888,16 @@ module.exports = function createPersonasRouter(pool) {
         });
       }
 
+      let alianzaCodigoRow = null;
+      if (codigoAlianzaNorm) {
+        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+          codigo: codigoAlianzaNorm,
+          estado: 'canjeado',
+          grupoTamano: body.numero_personas_grupo || 1,
+          inscripcionRefOpaco: persona.persona_id
+        });
+      }
+
       await registrarBitacora(client, {
         accion: 'crear_persona',
         entidad: 'personas',
@@ -837,11 +906,32 @@ module.exports = function createPersonasRouter(pool) {
         detalle: {
           rol_principal: rolFinal,
           alumno_id: alumno?.alumno_id || null,
-          docente_id: docente?.docente_id || null
+          docente_id: docente?.docente_id || null,
+          atribucion_id: atribucion?.atribucion_id || null,
+          codigo_alianza: codigoAlianzaNorm || null
         }
       });
 
       await client.query('COMMIT');
+
+      let alianzaEventoEncolado = false;
+      if (codigoAlianzaNorm) {
+        try {
+          await alianzaService.encolarEvento({
+            idEvento: `persona-alta-${persona.persona_id}-${codigoAlianzaNorm}`,
+            tipo: 'codigo.canjeado',
+            codigo: codigoAlianzaNorm,
+            datos: {
+              id_persona: String(persona.persona_id),
+              programa: null
+            }
+          });
+          await alianzaService.procesarColaPendientes(10);
+          alianzaEventoEncolado = true;
+        } catch (alianzaErr) {
+          console.warn('Evento de alianza pendiente en POST /:', alianzaErr.message);
+        }
+      }
 
       return res.status(201).json({
         ok: true,
@@ -853,18 +943,22 @@ module.exports = function createPersonasRouter(pool) {
           puesto_actual: alumno?.puesto_actual || null,
           docente_id: docente?.docente_id || null,
           numero_empleado: docente?.numero_empleado || null,
-          atribucion_id: atribucion?.atribucion_id || null
+          atribucion_id: atribucion?.atribucion_id || null,
+          atribucion,
+          alianza_codigo: alianzaCodigoRow,
+          alianza_evento_encolado: alianzaEventoEncolado
         }
       });
     } catch (err) {
       await client.query('ROLLBACK');
+      console.error('Error en POST /api/personas:', err);
       if (err.code === '23505') {
         return res.status(409).json({
           ok: false,
           error: 'Ya existe un registro con ese correo, CURP, RFC, matrícula o número de empleado'
         });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -892,7 +986,7 @@ module.exports = function createPersonasRouter(pool) {
 
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const codigoReferido = limpiarTexto(
-      body.codigo_referido || body.codigo_alianza || body.utm_source,
+      body.codigo_referido || body.codigo_alianza || body.codigo || body.utm_source,
       120
     );
 
@@ -1120,6 +1214,25 @@ module.exports = function createPersonasRouter(pool) {
         );
       }
 
+      const codigoAlianzaNorm = extraerCodigoAlianza({
+        codigo_alianza: body.codigo_alianza,
+        codigo: body.codigo,
+        codigo_referido: body.codigo_referido,
+        utm_source: utmSourceFinal
+      });
+
+      let alianzaCodigoRow = null;
+      if (codigoAlianzaNorm) {
+        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+          codigo: codigoAlianzaNorm,
+          estado: 'canjeado',
+          grupoTamano: body.numero_personas_grupo || 1,
+          programaCodigo: plan.clave_plan,
+          cohorteCodigo: generacion,
+          inscripcionRefOpaco: inscripcion.inscripcion_id
+        });
+      }
+
       await registrarBitacora(client, {
         accion: 'inscribir_alumno_programa',
         entidad: 'inscripciones_programa',
@@ -1129,7 +1242,9 @@ module.exports = function createPersonasRouter(pool) {
           persona_id: persona.persona_id,
           alumno_id: alumno.alumno_id,
           plan_id: planId,
-          ciclo_id: cicloId
+          ciclo_id: cicloId,
+          atribucion_id: atribucion?.atribucion_id || null,
+          codigo_alianza: codigoAlianzaNorm || null
         }
       });
 
@@ -1137,7 +1252,6 @@ module.exports = function createPersonasRouter(pool) {
       enTransaccion = false;
 
       let alianzaEventoEncolado = false;
-      const codigoAlianzaNorm = normalizarCodigoAlianza(utmSourceFinal || '');
       if (codigoAlianzaNorm) {
         try {
           await alianzaService.encolarEvento({
@@ -1170,7 +1284,9 @@ module.exports = function createPersonasRouter(pool) {
           nombre_plan: plan.nombre_plan,
           ciclo_id: cicloId,
           estatus: inscripcion.estatus,
-          atribucion_id: atribucion?.atribucion_id || null
+          atribucion_id: atribucion?.atribucion_id || null,
+          atribucion,
+          alianza_codigo: alianzaCodigoRow
         },
         alianza_evento_encolado: alianzaEventoEncolado
       });
@@ -1196,7 +1312,7 @@ module.exports = function createPersonasRouter(pool) {
           error: `Formato inválido en parámetro o campo: ${err.message}`
         });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
     } finally {
       client.release();
     }
@@ -1244,8 +1360,10 @@ module.exports = function createPersonasRouter(pool) {
     } = req.body || {};
 
     const rawReferencia =
-      utm_source ||
+      codigo_alianza ||
+      codigo ||
       codigo_referido ||
+      utm_source ||
       req.headers['x-referral-source'] ||
       '';
     const utmSourceLimpio =
@@ -1256,7 +1374,8 @@ module.exports = function createPersonasRouter(pool) {
     const codigoAlianzaLimpio = extraerCodigoAlianza({
       codigo_alianza,
       codigo,
-      utm_source: utmSourceLimpio
+      codigo_referido,
+      utm_source: utm_source || utmSourceLimpio
     });
 
     const planIdNum = Number(plan_id);
@@ -1478,80 +1597,48 @@ module.exports = function createPersonasRouter(pool) {
         .join(' ')
         .trim();
 
-      const referenciaParaAtribucion = utmSourceLimpio || codigoAlianzaLimpio;
+      const referenciaParaAtribucion = codigoAlianzaLimpio || utmSourceLimpio;
       let atribucionRegistrada = null;
+
       if (referenciaParaAtribucion) {
-        const aliadoRes = await client.query(
-          `SELECT aliado_id, codigo_referido
-           FROM public.aliados_comerciales
-           WHERE UPPER(codigo_referido) = UPPER($1)
-              OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
-           LIMIT 1`,
-          [referenciaParaAtribucion]
-        );
+        atribucionRegistrada = await registrarAtribucionSiAplica(client, {
+          codigoReferido: referenciaParaAtribucion,
+          personaId,
+          prospectoId: personaId,
+          alumnoId,
+          inscripcionId: inscripcionCreada.inscripcion_id,
+          correoProspecto: cleanEmail,
+          nombreProspecto: nombreCompleto || cleanEmail,
+          programaCodigo,
+          origenCanal: codigoAlianzaLimpio ? 'codigo_alianza' : 'enlace',
+          utmSource: utm_source || codigoAlianzaLimpio || utmSourceLimpio,
+          utmMedium: utm_medium ? String(utm_medium).trim() : null,
+          utmCampaign: utm_campaign ? String(utm_campaign).trim() : null,
+          metadata: {
+            inscripcion_id: inscripcionCreada.inscripcion_id,
+            plan_id: planIdNum,
+            ciclo_ingreso_id: cicloIdNum,
+            matricula,
+            codigo_alianza: codigoAlianzaLimpio || null
+          }
+        });
+      }
 
-        const aliadoId = aliadoRes.rows[0]?.aliado_id || null;
-        if (aliadoId) {
-          const codigoParaAtribucion = aliadoRes.rows[0]?.codigo_referido || referenciaParaAtribucion;
+      const idInscripcionOpaco = String(inscripcionCreada.inscripcion_id);
+      const numGrupo = Number(numero_personas_grupo) > 0 ? Number(numero_personas_grupo) : 1;
+      const escalonNum = escalon_aplicado != null && escalon_aplicado !== '' ? Number(escalon_aplicado) : null;
 
-          const atribucionRes = await client.query(
-            `INSERT INTO public.atribuciones_referido (
-               aliado_id,
-               codigo_referido,
-               prospecto_id,
-               alumno_id,
-               correo_prospecto,
-               nombre_prospecto,
-               programa_codigo,
-               origen_canal,
-               utm_source,
-               utm_medium,
-               utm_campaign,
-               metadata,
-               estatus_atribucion,
-               atribuido_at,
-               expira_at
-             )
-             VALUES (
-               $1::uuid,
-               $2,
-               $3::uuid,
-               $4::uuid,
-               $5,
-               $6,
-               $7,
-               'enlace',
-               $8,
-               $9,
-               $10,
-               $11::jsonb,
-               'activa',
-               NOW(),
-               NOW() + INTERVAL '8 days'
-             )
-             RETURNING *`,
-            [
-              aliadoId,
-              codigoParaAtribucion,
-              personaId,
-              alumnoId,
-              cleanEmail,
-              nombreCompleto || cleanEmail,
-              programaCodigo,
-              utmSourceLimpio || codigoAlianzaLimpio,
-              utm_medium ? String(utm_medium).trim() : null,
-              utm_campaign ? String(utm_campaign).trim() : null,
-              JSON.stringify({
-                inscripcion_id: inscripcionCreada.inscripcion_id,
-                plan_id: planIdNum,
-                ciclo_ingreso_id: cicloIdNum,
-                matricula,
-                codigo_alianza: codigoAlianzaLimpio || null
-              })
-            ]
-          );
-          atribucionRegistrada = atribucionRes.rows[0];
-        }
+      let alianzaCodigoRow = null;
+      if (codigoAlianzaLimpio) {
+        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+          codigo: codigoAlianzaLimpio,
+          estado: 'canjeado',
+          escalonAplicado: escalonNum,
+          grupoTamano: numGrupo,
+          programaCodigo,
+          cohorteCodigo: cohorteValor,
+          inscripcionRefOpaco: idInscripcionOpaco
+        });
       }
 
       await client.query('COMMIT');
@@ -1559,35 +1646,6 @@ module.exports = function createPersonasRouter(pool) {
       let alianzaEventosEncolados = false;
       if (codigoAlianzaLimpio) {
         try {
-          const idInscripcionOpaco = String(inscripcionCreada.inscripcion_id);
-          const numGrupo = Number(numero_personas_grupo) > 0 ? Number(numero_personas_grupo) : 1;
-          const escalonNum = escalon_aplicado != null && escalon_aplicado !== '' ? Number(escalon_aplicado) : null;
-
-          await pool.query(
-            `INSERT INTO public.alianza_codigos (
-               codigo, estado, escalon_aplicado, grupo_tamano, programa_codigo,
-               cohorte_codigo, inscripcion_ref_opaco, canjeado_en, updated_at
-             )
-             VALUES ($1, 'canjeado', $2::numeric, $3::int, $4, $5, $6, NOW(), NOW())
-             ON CONFLICT (codigo) DO UPDATE
-             SET estado = 'canjeado',
-                 escalon_aplicado = COALESCE(EXCLUDED.escalon_aplicado, public.alianza_codigos.escalon_aplicado),
-                 grupo_tamano = COALESCE(EXCLUDED.grupo_tamano, public.alianza_codigos.grupo_tamano),
-                 programa_codigo = COALESCE(EXCLUDED.programa_codigo, public.alianza_codigos.programa_codigo),
-                 cohorte_codigo = COALESCE(EXCLUDED.cohorte_codigo, public.alianza_codigos.cohorte_codigo),
-                 inscripcion_ref_opaco = EXCLUDED.inscripcion_ref_opaco,
-                 canjeado_en = COALESCE(public.alianza_codigos.canjeado_en, NOW()),
-                 updated_at = NOW()`,
-            [
-              codigoAlianzaLimpio,
-              escalonNum,
-              numGrupo,
-              programaCodigo,
-              cohorteValor,
-              idInscripcionOpaco
-            ]
-          );
-
           await alianzaService.encolarEvento({
             idEvento: `canje-${idInscripcionOpaco}-${codigoAlianzaLimpio}`,
             tipo: 'codigo.canjeado',
@@ -1691,6 +1749,7 @@ module.exports = function createPersonasRouter(pool) {
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
           codigo_alianza: codigoAlianzaLimpio,
+          alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
           utm_source: utmSourceLimpio,
           atribucion: atribucionRegistrada,
@@ -1741,6 +1800,7 @@ module.exports = function createPersonasRouter(pool) {
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
           codigo_alianza: codigoAlianzaLimpio,
+          alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
           utm_source: utmSourceLimpio,
           atribucion: atribucionRegistrada,
@@ -1750,7 +1810,7 @@ module.exports = function createPersonasRouter(pool) {
     } catch (error) {
       await client.query('ROLLBACK');
       console.error('Error guardando en PostgreSQL:', error);
-      return res.status(500).json({ ok: false, error: error.message });
+      return res.status(500).json({ ok: false, error: error.message, code: error.code || null });
     } finally {
       client.release();
     }
