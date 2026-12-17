@@ -8,6 +8,7 @@ const path = require('path');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
 const verifySession = require('./verifySession');
+const { createAlianzaCodigosService } = require('./src/services/alianzaCodigos.service');
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -42,13 +43,14 @@ const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
 const hubspotClient = new hubspot.Client({
   accessToken: process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN,
 });
+const alianzaService = createAlianzaCodigosService(pool);
 
 // Endpoint de prueba / healthcheck
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', message: 'API de Boardroom Business School activa' });
 });
 
-app.get('/api/wakeup', async (req, res) => {
+app.get('/api/wakeup', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     res.status(200).json({ status: 'awake', timestamp: Date.now() });
@@ -299,8 +301,8 @@ app.get('/api/catalogos-registro', async (_req, res) => {
 
     const planes = planesRes.rows.map((p) => ({
       plan_id: p.plan_id,
-      clave_plan: p.clave_plan || p.codigo_plan || p.clave || '',
-      nombre_plan: p.nombre_plan || p.nombre || p.titulo || `Plan #${p.plan_id}`
+      clave_plan: p.clave_plan ?? p.codigo_plan ?? p.clave ?? '',
+      nombre_plan: p.nombre_plan ?? p.nombre ?? p.titulo ?? `Plan #${p.plan_id}`
     }));
 
     return res.status(200).json({
@@ -952,11 +954,10 @@ app.post('/api/webhooks/hubspot', (req, res) => {
   res.status(200).send('EVENT_RECEIVED');
 });
 
-//=======================================================
-//NEWSLETTERS & NOTICIAS RSS
-//=======================================================
+// =======================================================
+// NEWSLETTERS & NOTICIAS RSS
+// =======================================================
 
-// --- FUNCIONES AUXILIARES RSS ---
 function escapeXml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -1009,12 +1010,11 @@ function buildRssXml({ title, link, description, rows, detailPage, idField }) {
 </rss>`;
 }
 
-// --- RUTAS RSS (colocar antes de rutas /:slug o /:id) ---
-app.get('/api/noticias/rss', async (req, res) => {
+app.get('/api/noticias/rss', async (_req, res) => {
   try {
     const { rows } = await pool.query(`
       SELECT *
-      FROM noticias
+      FROM public.noticias
       WHERE status = 'published'
       ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
       LIMIT 50
@@ -1026,7 +1026,7 @@ app.get('/api/noticias/rss', async (req, res) => {
       description: 'Noticias, anuncios y actualidad directiva de Boardroom Business School.',
       rows,
       detailPage: 'noticia-detalle.html',
-      idField: 'id', // cámbialo a 'slug' si noticia-detalle.html usa ?slug=...
+      idField: 'id',
     });
 
     res.set('Content-Type', 'application/rss+xml; charset=utf-8');
@@ -1037,11 +1037,11 @@ app.get('/api/noticias/rss', async (req, res) => {
   }
 });
 
-app.get('/api/newsletters/rss', async (req, res) => {
+app.get('/api/newsletters/rss', async (_req, res) => {
   try {
     const { rows } = await pool.query(`
       SELECT *
-      FROM newsletters
+      FROM public.newsletters
       WHERE status = 'published'
       ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
       LIMIT 50
@@ -1053,7 +1053,7 @@ app.get('/api/newsletters/rss', async (req, res) => {
       description: 'Ediciones editoriales, insights directivos y newsletters de Boardroom Business School.',
       rows,
       detailPage: 'newsletter-detalle.html',
-      idField: 'id', // cámbialo a 'slug' si newsletter-detalle.html usa ?slug=...
+      idField: 'id',
     });
 
     res.set('Content-Type', 'application/rss+xml; charset=utf-8');
@@ -1063,7 +1063,6 @@ app.get('/api/newsletters/rss', async (req, res) => {
     res.status(500).send('Error generando RSS de newsletters');
   }
 });
-
 
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
@@ -1124,12 +1123,17 @@ app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
 const cursosDiplomadosRoutes = require('./src/routes/cursos_diplomados.routes')(pool);
 app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
 
+const cohortesRoutes = require('./src/routes/cohortes.routes')(pool);
+app.use('/api/cohortes', apiKeyAuth, cohortesRoutes);
+
 const newslettersRoutes = require('./src/routes/newsletters.routes')(pool);
 app.use('/api/newsletters', newslettersRoutes);
 
 const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
 app.use('/api', registroAlumnoRoutes);
 
+const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
+app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
@@ -1142,6 +1146,12 @@ app.use((err, _req, res, _next) => {
   console.error('Error no controlado en server:', err);
   return res.status(500).json({ ok: false, error: 'Error interno del servidor' });
 });
+
+setInterval(() => {
+  alianzaService.procesarColaPendientes(20).catch((err) => {
+    console.warn('Reintento periódico de cola de alianza:', err.message);
+  });
+}, 60 * 1000).unref();
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Backend API escuchando en puerto ${PORT}`));

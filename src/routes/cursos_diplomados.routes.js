@@ -2,6 +2,10 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const {
+  createAlianzaCodigosService,
+  normalizarCodigoAlianza
+} = require('../services/alianzaCodigos.service');
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -313,6 +317,24 @@ function limpiarCodigoReferido(val) {
   return s ? s.slice(0, 120) : null;
 }
 
+function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, utm_source }) {
+  const candidatoDirecto =
+    (typeof codigo_alianza === 'string' && codigo_alianza.trim() ? codigo_alianza.trim() : null) ||
+    (typeof codigo === 'string' && codigo.trim() ? codigo.trim() : null);
+
+  if (candidatoDirecto) {
+    const norm = normalizarCodigoAlianza(candidatoDirecto);
+    return norm || null;
+  }
+
+  if (typeof utm_source === 'string' && /^TRB-/i.test(utm_source.trim())) {
+    const norm = normalizarCodigoAlianza(utm_source.trim());
+    return norm || null;
+  }
+
+  return null;
+}
+
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
   personaId,
@@ -419,6 +441,51 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
 
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
+  const alianzaService = createAlianzaCodigosService(pool);
+
+  async function buscarCodigoAlianzaPorInscripcionCd(clientOrPool, inscripcionCdId) {
+    if (!inscripcionCdId) return null;
+    const idStr = String(inscripcionCdId);
+
+    const codRes = await clientOrPool.query(
+      `SELECT codigo, programa_codigo, cohorte_codigo
+       FROM public.alianza_codigos
+       WHERE inscripcion_ref_opaco = $1::text
+       ORDER BY updated_at DESC NULLS LAST, created_at DESC
+       LIMIT 1`,
+      [idStr]
+    );
+    if (codRes.rows.length) {
+      return {
+        codigo: codRes.rows[0].codigo,
+        programa: codRes.rows[0].programa_codigo || null,
+        cohorte: codRes.rows[0].cohorte_codigo || null
+      };
+    }
+
+    const atrRes = await clientOrPool.query(
+      `SELECT ar.codigo_referido, ar.utm_source, ar.programa_codigo
+       FROM public.atribuciones_referido ar
+       WHERE (ar.inscripcion_id = $1::uuid OR ar.metadata->>'inscripcion_cd_id' = $2::text)
+         AND (
+           COALESCE(ar.codigo_referido, '') ILIKE 'TRB-%'
+           OR COALESCE(ar.utm_source, '') ILIKE 'TRB-%'
+         )
+       ORDER BY ar.created_at DESC
+       LIMIT 1`,
+      [inscripcionCdId, idStr]
+    );
+    if (atrRes.rows.length) {
+      const rawCod = atrRes.rows[0].codigo_referido || atrRes.rows[0].utm_source;
+      return {
+        codigo: normalizarCodigoAlianza(rawCod) || null,
+        programa: atrRes.rows[0].programa_codigo || null,
+        cohorte: null
+      };
+    }
+
+    return null;
+  }
 
   // 1. CATÁLOGO
   async function listarCursos(req, res) {
@@ -1045,7 +1112,13 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       );
       const utmMediumCapturado = limpiarCodigoReferido(body.utm_medium);
       const utmCampaignCapturado = limpiarCodigoReferido(body.utm_campaign);
+      const codigoAlianzaLimpio = extraerCodigoAlianzaCurso({
+        codigo_alianza: body.codigo_alianza,
+        codigo: body.codigo,
+        utm_source: utmSourceCapturado
+      });
 
+      const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
       let personaId = String(body.persona_id || '').trim();
       let personaDatos = {
         nombre: body.nombre ? String(body.nombre).trim() : null,
@@ -1060,7 +1133,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         const apellidoMaterno = body.apellido_materno ? String(body.apellido_materno).trim() : null;
         const emailPersonal = String(body.email_personal || '').trim().toLowerCase();
         const telefonoMovil = body.telefono_movil ? String(body.telefono_movil).trim() : null;
-        const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
 
         if (!nombre || !apellidoPaterno || !emailPersonal) {
           await client.query('ROLLBACK');
@@ -1098,11 +1170,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         } else {
           const newPer = await client.query(
             `INSERT INTO public.personas (
-               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, empresa_actual, utm_source
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, utm_source
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING persona_id, nombre, apellido_paterno, apellido_materno, email_personal`,
-            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, empresaActual, utmSourceCapturado]
+            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, utmSourceCapturado]
           );
           const perRow = newPer.rows[0];
           personaId = perRow.persona_id;
@@ -1149,7 +1221,16 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         `SELECT alumno_id FROM public.alumnos WHERE persona_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
         [personaId]
       );
-      const alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
+      let alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
+      if (alumnoId && empresaActual) {
+        await client.query(
+          `UPDATE public.alumnos
+           SET empresa_actual = COALESCE(empresa_actual, $1),
+               updated_at = NOW()
+           WHERE alumno_id = $2::uuid`,
+          [empresaActual, alumnoId]
+        );
+      }
 
       const modalidadPrecio = String(body.modalidad_precio || body.tipo_precio || '').trim().toLowerCase();
       let precioPorModalidad = Number(curso.precio || 0);
@@ -1188,7 +1269,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           descuentoAplicado,
           curso.moneda || 'MXN',
           body.observaciones ? String(body.observaciones).trim() : null,
-          utmSourceCapturado
+          utmSourceCapturado || codigoAlianzaLimpio
         ]
       );
 
@@ -1230,15 +1311,18 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         .filter(Boolean)
         .join(' ');
 
+      const programaCodigo = curso.clave || curso.slug || String(curso.curso_id);
+      const referenciaParaAtribucion = utmSourceCapturado || codigoAlianzaLimpio;
+
       const atribucionAlianza = await registrarAtribucionAlianzaEnInscripcion(client, {
-        codigoReferido: utmSourceCapturado,
+        codigoReferido: referenciaParaAtribucion,
         personaId,
         alumnoId,
         inscripcionCdId: inscripcion.inscripcion_cd_id,
         correoProspecto: personaDatos.email_personal,
         nombreProspecto: nombreCompleto || null,
-        programaCodigo: curso.clave || curso.slug || String(curso.curso_id),
-        utmSource: utmSourceCapturado,
+        programaCodigo,
+        utmSource: utmSourceCapturado || codigoAlianzaLimpio,
         utmMedium: utmMediumCapturado,
         utmCampaign: utmCampaignCapturado,
         metadata: {
@@ -1246,16 +1330,83 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           titulo_programa: curso.titulo,
           tipo_programa: curso.tipo,
           modalidad_precio: modalidadPrecio || 'base',
-          folio_inscripcion: folioInscripcion
+          folio_inscripcion: folioInscripcion,
+          codigo_alianza: codigoAlianzaLimpio || null
         }
       });
 
       await client.query('COMMIT');
+
+      let alianzaEventosEncolados = false;
+      if (codigoAlianzaLimpio) {
+        try {
+          const idInscripcionOpaco = String(inscripcion.inscripcion_cd_id);
+          const numGrupo = Number(body.numero_personas_grupo) > 0 ? Number(body.numero_personas_grupo) : 1;
+          const escalonNum = body.escalon_aplicado != null && body.escalon_aplicado !== ''
+            ? Number(body.escalon_aplicado)
+            : null;
+          const cohorteValor = body.cohorte ? String(body.cohorte).trim() : null;
+
+          await pool.query(
+            `INSERT INTO public.alianza_codigos (
+               codigo, estado, escalon_aplicado, grupo_tamano, programa_codigo,
+               cohorte_codigo, inscripcion_ref_opaco, canjeado_en, updated_at
+             )
+             VALUES ($1, 'canjeado', $2::numeric, $3::int, $4, $5, $6, NOW(), NOW())
+             ON CONFLICT (codigo) DO UPDATE
+             SET estado = 'canjeado',
+                 escalon_aplicado = COALESCE(EXCLUDED.escalon_aplicado, public.alianza_codigos.escalon_aplicado),
+                 grupo_tamano = COALESCE(EXCLUDED.grupo_tamano, public.alianza_codigos.grupo_tamano),
+                 programa_codigo = COALESCE(EXCLUDED.programa_codigo, public.alianza_codigos.programa_codigo),
+                 cohorte_codigo = COALESCE(EXCLUDED.cohorte_codigo, public.alianza_codigos.cohorte_codigo),
+                 inscripcion_ref_opaco = EXCLUDED.inscripcion_ref_opaco,
+                 canjeado_en = COALESCE(public.alianza_codigos.canjeado_en, NOW()),
+                 updated_at = NOW()`,
+            [
+              codigoAlianzaLimpio,
+              escalonNum,
+              numGrupo,
+              programaCodigo,
+              cohorteValor,
+              idInscripcionOpaco
+            ]
+          );
+
+          await alianzaService.encolarEvento({
+            idEvento: `canje-${idInscripcionOpaco}-${codigoAlianzaLimpio}`,
+            tipo: 'codigo.canjeado',
+            codigo: codigoAlianzaLimpio,
+            datos: {
+              programa: programaCodigo,
+              id_inscripcion: idInscripcionOpaco
+            }
+          });
+
+          await alianzaService.encolarEvento({
+            idEvento: `insc-${idInscripcionOpaco}-${codigoAlianzaLimpio}`,
+            tipo: 'inscripcion.registrada',
+            codigo: codigoAlianzaLimpio,
+            datos: {
+              programa: programaCodigo,
+              cohorte: cohorteValor,
+              escalon_aplicado: escalonNum,
+              numero_personas_grupo: numGrupo
+            }
+          });
+
+          await alianzaService.procesarColaPendientes(10);
+          alianzaEventosEncolados = true;
+        } catch (alianzaErr) {
+          console.warn('Evento de alianza pendiente de reintento:', alianzaErr.message);
+        }
+      }
+
       return res.status(201).json({
         ok: true,
         data: inscripcion,
         pago_inicial: pagoInicial,
-        alianza: atribucionAlianza
+        alianza: atribucionAlianza,
+        alianza_eventos_encolados: alianzaEventosEncolados
       });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1273,7 +1424,8 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   router.patch('/inscripciones/:inscripcionCdId', async (req, res) => {
     const { inscripcionCdId } = req.params;
-    if (!UUID_REGEX.test(String(inscripcionCdId).trim())) {
+    const idLimpio = String(inscripcionCdId).trim();
+    if (!UUID_REGEX.test(idLimpio)) {
       return res.status(400).json({ ok: false, error: 'inscripcion_cd_id inválido' });
     }
 
@@ -1315,14 +1467,46 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           body.observaciones !== undefined ? String(body.observaciones) : null,
           emitirConstancia,
           generarFolio('CONST'),
-          String(inscripcionCdId).trim()
+          idLimpio
         ]
       );
 
       if (!rows.length) {
         return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
       }
-      return res.json({ ok: true, data: rows[0] });
+
+      const actualizada = rows[0];
+      let alianzaEventoEncolado = false;
+
+      if (body.estatus === 'baja') {
+        try {
+          const codigoInfo = await buscarCodigoAlianzaPorInscripcionCd(pool, idLimpio);
+          if (codigoInfo?.codigo) {
+            const motivoCancelacion = textoOpcional(body.motivo) ||
+              textoOpcional(body.observaciones) ||
+              'baja_inscripcion';
+
+            await alianzaService.encolarEvento({
+              idEvento: `cancel-cd-${idLimpio}`,
+              tipo: 'inscripcion.cancelada',
+              codigo: codigoInfo.codigo,
+              datos: {
+                motivo: motivoCancelacion
+              }
+            });
+            await alianzaService.procesarColaPendientes(10);
+            alianzaEventoEncolado = true;
+          }
+        } catch (alianzaErr) {
+          console.warn('Evento inscripcion.cancelada pendiente de reintento:', alianzaErr.message);
+        }
+      }
+
+      return res.json({
+        ok: true,
+        data: actualizada,
+        alianza_evento_encolado: alianzaEventoEncolado
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
