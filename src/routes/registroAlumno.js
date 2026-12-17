@@ -77,7 +77,8 @@ async function enviarAHubSpot({
   inscripcionId,
   utmSource,
   rfc,
-  tipoPersona
+  tipoPersona,
+  curp
 }) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
@@ -93,6 +94,7 @@ async function enviarAHubSpot({
     lastname: apellido || '',
     phone: telefono || '',
     ...(passwordHash ? { password_hash: passwordHash, military_status: 'Activo' } : {}),
+    ...(curp ? { curp } : {}),
     ...(rfc ? { rfc } : {}),
     ...(tipoPersona ? { tipo_persona: tipoPersona } : {})
   };
@@ -227,8 +229,12 @@ module.exports = (pool) => {
       ciudad,
       estado,
       pais,
+      curp,
       rfc,
       tipo_persona,
+      fuente_origen,
+      rol_principal,
+      notas,
       plan_id,
       ciclo_ingreso_id,
       generacion,
@@ -263,6 +269,8 @@ module.exports = (pool) => {
       utm_source: utmSourceLimpio
     });
 
+    const utmSourceEfectivo = utmSourceLimpio || codigoAlianzaLimpio || null;
+
     const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
 
@@ -290,6 +298,19 @@ module.exports = (pool) => {
       return res.status(400).json({ ok: false, error: rfcCheck.error });
     }
     const rfcLimpio = rfcCheck.value;
+
+    const curpLimpia =
+      typeof curp === 'string' && curp.trim() ? curp.trim().toUpperCase() : null;
+    const fuenteOrigenLimpia =
+      typeof fuente_origen === 'string' && fuente_origen.trim()
+        ? fuente_origen.trim()
+        : 'registro_alumno_db';
+    const rolPrincipalLimpio =
+      typeof rol_principal === 'string' && rol_principal.trim()
+        ? rol_principal.trim()
+        : 'alumno';
+    const notasLimpias =
+      typeof notas === 'string' && notas.trim() ? notas.trim() : null;
 
     const cleanEmail = String(email).trim().toLowerCase();
     const passwordHash =
@@ -339,23 +360,33 @@ module.exports = (pool) => {
                apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
                apellido_materno = COALESCE(NULLIF($3, ''), apellido_materno),
                telefono_movil = COALESCE(NULLIF($4, ''), telefono_movil),
-               pais_residencia = COALESCE(NULLIF($5, ''), pais_residencia),
-               estado_residencia = COALESCE(NULLIF($6, ''), estado_residencia),
-               ciudad_residencia = COALESCE(NULLIF($7, ''), ciudad_residencia),
-               rfc = COALESCE(NULLIF($8, ''), rfc),
-               tipo_persona = COALESCE(NULLIF($9, ''), tipo_persona),
+               curp = COALESCE(NULLIF($5, ''), curp),
+               pais_residencia = COALESCE(NULLIF($6, ''), pais_residencia),
+               estado_residencia = COALESCE(NULLIF($7, ''), estado_residencia),
+               ciudad_residencia = COALESCE(NULLIF($8, ''), ciudad_residencia),
+               rfc = COALESCE(NULLIF($9, ''), rfc),
+               tipo_persona = COALESCE(NULLIF($10, ''), tipo_persona),
+               fuente_origen = COALESCE(NULLIF($11, ''), fuente_origen),
+               utm_source = COALESCE(NULLIF($12, ''), utm_source),
+               rol_principal = COALESCE(NULLIF($13, ''), rol_principal),
+               notas = COALESCE(NULLIF($14, ''), notas),
                updated_at = NOW()
-           WHERE persona_id = $10::uuid`,
+           WHERE persona_id = $15::uuid`,
           [
             nombre ? String(nombre).trim() : '',
             apellido_paterno ? String(apellido_paterno).trim() : '',
             apellido_materno ? String(apellido_materno).trim() : '',
             telefono ? String(telefono).trim() : '',
+            curpLimpia || '',
             pais ? String(pais).trim() : '',
             estado ? String(estado).trim() : '',
             ciudad ? String(ciudad).trim() : '',
             rfcLimpio || '',
             tipoPersonaLimpio || '',
+            fuenteOrigenLimpia || '',
+            utmSourceEfectivo || '',
+            rolPrincipalLimpio || '',
+            notasLimpias || '',
             personaId
           ]
         );
@@ -363,9 +394,10 @@ module.exports = (pool) => {
         const personaNueva = await client.query(
           `INSERT INTO public.personas (
              nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-             pais_residencia, estado_residencia, ciudad_residencia, rfc, tipo_persona
+             curp, pais_residencia, estado_residencia, ciudad_residencia, rfc, tipo_persona,
+             fuente_origen, utm_source, rol_principal, notas
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
            RETURNING persona_id`,
           [
             nombre ? String(nombre).trim() : '',
@@ -373,11 +405,16 @@ module.exports = (pool) => {
             apellido_materno ? String(apellido_materno).trim() : null,
             cleanEmail,
             telefono ? String(telefono).trim() : null,
+            curpLimpia,
             pais ? String(pais).trim() : null,
             estado ? String(estado).trim() : null,
             ciudad ? String(ciudad).trim() : null,
             rfcLimpio,
-            tipoPersonaLimpio
+            tipoPersonaLimpio,
+            fuenteOrigenLimpia,
+            utmSourceEfectivo,
+            rolPrincipalLimpio,
+            notasLimpias
           ]
         );
         personaId = personaNueva.rows[0].persona_id;
@@ -459,7 +496,7 @@ module.exports = (pool) => {
         .trim();
 
       // 4. Registrar atribución en public.atribuciones_referido si existe utm_source / codigo_referido / codigo_alianza
-      const referenciaParaAtribucion = utmSourceLimpio || codigoAlianzaLimpio;
+      const referenciaParaAtribucion = utmSourceEfectivo;
       let atribucionRegistrada = null;
       if (referenciaParaAtribucion) {
         const aliadoRes = await client.query(
@@ -518,7 +555,7 @@ module.exports = (pool) => {
             cleanEmail,
             nombreCompleto || cleanEmail,
             programaCodigo,
-            utmSourceLimpio || codigoAlianzaLimpio,
+            utmSourceEfectivo,
             utm_medium ? String(utm_medium).trim() : null,
             utm_campaign ? String(utm_campaign).trim() : null,
             JSON.stringify({
@@ -610,9 +647,10 @@ module.exports = (pool) => {
           planId: planIdNum,
           generacion: cohorteValor,
           inscripcionId: inscripcionCreada.inscripcion_id,
-          utmSource: utmSourceLimpio,
+          utmSource: utmSourceEfectivo,
           rfc: rfcLimpio,
-          tipoPersona: tipoPersonaLimpio
+          tipoPersona: tipoPersonaLimpio,
+          curp: curpLimpia
         });
 
         if (hsResult.contactId) {
@@ -650,8 +688,8 @@ module.exports = (pool) => {
             'crear_inscripcion_contacto',
             JSON.stringify({
               ...hsResult,
-              utm_source: utmSourceLimpio,
-              codigo_referido: utmSourceLimpio,
+              utm_source: utmSourceEfectivo,
+              codigo_referido: utmSourceEfectivo,
               atribucion_id: atribucionRegistrada?.atribucion_id || null,
               password_hash_enviado: Boolean(passwordHash)
             }),
@@ -664,11 +702,14 @@ module.exports = (pool) => {
           persona_id: personaId,
           alumno_id: alumnoId,
           matricula,
+          curp: curpLimpia,
           rfc: rfcLimpio,
           tipo_persona: tipoPersonaLimpio,
+          fuente_origen: fuenteOrigenLimpia,
+          rol_principal: rolPrincipalLimpio,
           codigo_alianza: codigoAlianzaLimpio,
           alianza_eventos_encolados: alianzaEventosEncolados,
-          utm_source: utmSourceLimpio,
+          utm_source: utmSourceEfectivo,
           atribucion: atribucionRegistrada,
           inscripcion: {
             ...inscripcionCreada,
@@ -695,8 +736,8 @@ module.exports = (pool) => {
               email: cleanEmail,
               plan_id: planIdNum,
               generacion: cohorteValor,
-              utm_source: utmSourceLimpio,
-              codigo_referido: utmSourceLimpio,
+              utm_source: utmSourceEfectivo,
+              codigo_referido: utmSourceEfectivo,
               atribucion_id: atribucionRegistrada?.atribucion_id || null
             }),
             'error',
@@ -711,11 +752,14 @@ module.exports = (pool) => {
           persona_id: personaId,
           alumno_id: alumnoId,
           matricula,
+          curp: curpLimpia,
           rfc: rfcLimpio,
           tipo_persona: tipoPersonaLimpio,
+          fuente_origen: fuenteOrigenLimpia,
+          rol_principal: rolPrincipalLimpio,
           codigo_alianza: codigoAlianzaLimpio,
           alianza_eventos_encolados: alianzaEventosEncolados,
-          utm_source: utmSourceLimpio,
+          utm_source: utmSourceEfectivo,
           atribucion: atribucionRegistrada,
           inscripcion: inscripcionCreada
         });
