@@ -86,13 +86,22 @@ function validarRFC(rfc, tipoPersona) {
 
 /**
  * Extrae EXCLUSIVAMENTE un código único de alianza/canje (nunca usa utm_source).
+ * Permite respaldo desde body.metadata si no viene en la raíz del body.
  */
-function extraerCodigoUnicoAlianza({ codigo_unico, codigo_canje, codigo_alianza, codigo }) {
+function extraerCodigoUnicoAlianza(body = {}) {
+  const meta = body && typeof body.metadata === 'object' && body.metadata !== null
+    ? body.metadata
+    : {};
+
   const candidato =
-    limpiarTexto(codigo_unico, 120) ||
-    limpiarTexto(codigo_canje, 120) ||
-    limpiarTexto(codigo_alianza, 120) ||
-    limpiarTexto(codigo, 120);
+    limpiarTexto(body.codigo_unico, 120) ||
+    limpiarTexto(body.codigo_canje, 120) ||
+    limpiarTexto(body.codigo_alianza, 120) ||
+    limpiarTexto(body.codigo, 120) ||
+    limpiarTexto(meta.codigo_unico, 120) ||
+    limpiarTexto(meta.codigo_canje, 120) ||
+    limpiarTexto(meta.codigo_alianza, 120) ||
+    limpiarTexto(meta.codigo, 120);
 
   if (!candidato) return null;
 
@@ -285,8 +294,6 @@ module.exports = function createPersonasRouter(pool) {
        FROM public.aliados_comerciales
        WHERE UPPER(codigo_referido) = UPPER($1)
           OR UPPER(codigo_referido) = UPPER($2)
-          OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
-          OR (LOWER($2) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
        LIMIT 1`,
       [clean, norm]
     );
@@ -296,7 +303,8 @@ module.exports = function createPersonasRouter(pool) {
       return {
         aliado_id: ali.aliado_id,
         nombre_aliado: ali.nombre_aliado,
-        codigo_canonico: ali.codigo_referido || norm,
+        // Respeta el código enviado; solo usa el de BD si no vino código
+        codigo_canonico: clean || ali.codigo_referido || norm,
         codigo_capturado: clean
       };
     }
@@ -304,7 +312,7 @@ module.exports = function createPersonasRouter(pool) {
     return {
       aliado_id: null,
       nombre_aliado: null,
-      codigo_canonico: norm,
+      codigo_canonico: clean,
       codigo_capturado: clean
     };
   }
@@ -777,21 +785,17 @@ module.exports = function createPersonasRouter(pool) {
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const utmSourceLimpio = limpiarTexto(body.utm_source, 120);
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
-    const codigoUnicoAlianza = extraerCodigoUnicoAlianza({
-      codigo_unico: body.codigo_unico,
-      codigo_canje: body.codigo_canje,
-      codigo_alianza: body.codigo_alianza,
-      codigo: body.codigo
-    });
+    const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
 
-      const referenciaAliado = codigoReferidoLimpio || utmSourceLimpio;
-      const aliRes = referenciaAliado ? await resolverAliadoPorCodigo(client, referenciaAliado) : null;
-      const utmSourceFinal = utmSourceLimpio || aliRes?.codigo_canonico || null;
-      const codigoReferidoFinal = codigoReferidoLimpio || aliRes?.codigo_canonico || utmSourceLimpio || null;
+      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+      const utmSourceParaDb = utmSourceLimpio || null;
+      const aliRes = codigoReferidoParaDb
+        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
+        : null;
 
       const personaRes = await client.query(
         `INSERT INTO public.personas (
@@ -818,7 +822,7 @@ module.exports = function createPersonasRouter(pool) {
           limpiarTexto(body.estado_residencia, 100),
           limpiarTexto(body.ciudad_residencia, 100),
           limpiarTexto(body.fuente_origen, 80) || 'control_escolar',
-          utmSourceFinal,
+          utmSourceParaDb,
           rolFinal,
           limpiarTexto(body.notas, 1000)
         ]
@@ -871,16 +875,16 @@ module.exports = function createPersonasRouter(pool) {
       }
 
       let atribucion = null;
-      if (codigoReferidoFinal || utmSourceFinal) {
+      if (codigoReferidoParaDb || utmSourceParaDb) {
         atribucion = await registrarAtribucionSiAplica(client, {
-          codigoReferido: codigoReferidoFinal,
+          codigoReferido: codigoReferidoParaDb,
           personaId: persona.persona_id,
           prospectoId: persona.persona_id,
           alumnoId: alumno?.alumno_id || null,
           correoProspecto: emailPersonal,
           nombreProspecto: `${nombre} ${apellidoPaterno}`,
           origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
-          utmSource: utmSourceFinal,
+          utmSource: utmSourceParaDb,
           utmMedium: body.utm_medium || 'control_escolar',
           utmCampaign: body.utm_campaign || 'alta_persona'
         });
@@ -907,7 +911,8 @@ module.exports = function createPersonasRouter(pool) {
           docente_id: docente?.docente_id || null,
           atribucion_id: atribucion?.atribucion_id || null,
           codigo_alianza: codigoUnicoAlianza || null,
-          utm_source: utmSourceFinal || null
+          codigo_referido: codigoReferidoParaDb || null,
+          utm_source: utmSourceParaDb || null
         }
       });
 
@@ -987,12 +992,7 @@ module.exports = function createPersonasRouter(pool) {
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const utmSourceLimpio = limpiarTexto(body.utm_source, 120);
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
-    const codigoUnicoAlianza = extraerCodigoUnicoAlianza({
-      codigo_unico: body.codigo_unico,
-      codigo_canje: body.codigo_canje,
-      codigo_alianza: body.codigo_alianza,
-      codigo: body.codigo
-    });
+    const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
 
     const client = await pool.connect();
     let enTransaccion = false;
@@ -1016,10 +1016,11 @@ module.exports = function createPersonasRouter(pool) {
 
       const plan = planRes.rows[0];
 
-      const referenciaAliado = codigoReferidoLimpio || utmSourceLimpio;
-      const aliRes = referenciaAliado ? await resolverAliadoPorCodigo(client, referenciaAliado) : null;
-      const utmSourceFinal = utmSourceLimpio || aliRes?.codigo_canonico || null;
-      const codigoReferidoFinal = codigoReferidoLimpio || aliRes?.codigo_canonico || utmSourceLimpio || null;
+      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+      const utmSourceParaDb = utmSourceLimpio || null;
+      const aliRes = codigoReferidoParaDb
+        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
+        : null;
 
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
@@ -1068,7 +1069,7 @@ module.exports = function createPersonasRouter(pool) {
             limpiarTexto(body.estado_residencia, 100),
             limpiarTexto(body.ciudad_residencia, 100),
             limpiarTexto(body.fuente_origen, 80),
-            utmSourceFinal,
+            utmSourceParaDb,
             limpiarTexto(body.notas, 1000),
             personaId
           ]
@@ -1100,7 +1101,7 @@ module.exports = function createPersonasRouter(pool) {
             limpiarTexto(body.estado_residencia, 100),
             limpiarTexto(body.ciudad_residencia, 100),
             limpiarTexto(body.fuente_origen, 80) || 'inscripcion_control_escolar',
-            utmSourceFinal,
+            utmSourceParaDb,
             limpiarTexto(body.notas, 1000)
           ]
         );
@@ -1182,14 +1183,14 @@ module.exports = function createPersonasRouter(pool) {
           cicloId,
           generacion,
           estatusInscripcion,
-          utmSourceFinal
+          utmSourceParaDb
         ]
       );
 
       const inscripcion = insProgRes.rows[0];
 
       const atribucion = await registrarAtribucionSiAplica(client, {
-        codigoReferido: codigoReferidoFinal,
+        codigoReferido: codigoReferidoParaDb,
         personaId: persona.persona_id,
         prospectoId: persona.persona_id,
         alumnoId: alumno.alumno_id,
@@ -1198,7 +1199,7 @@ module.exports = function createPersonasRouter(pool) {
         nombreProspecto: `${nombre} ${apellidoPaterno}`,
         programaCodigo: plan.clave_plan,
         origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
-        utmSource: utmSourceFinal,
+        utmSource: utmSourceParaDb,
         utmMedium: body.utm_medium || 'inscripcion',
         utmCampaign: body.utm_campaign || plan.clave_plan,
         metadata: {
@@ -1244,7 +1245,8 @@ module.exports = function createPersonasRouter(pool) {
           ciclo_id: cicloId,
           atribucion_id: atribucion?.atribucion_id || null,
           codigo_alianza: codigoUnicoAlianza || null,
-          utm_source: utmSourceFinal || null
+          codigo_referido: codigoReferidoParaDb || null,
+          utm_source: utmSourceParaDb || null
         }
       });
 
@@ -1326,6 +1328,7 @@ module.exports = function createPersonasRouter(pool) {
   });
 
   router.post('/registro-alumno-db', async (req, res) => {
+    const body = req.body || {};
     const {
       nombre,
       apellido_paterno,
@@ -1354,13 +1357,9 @@ module.exports = function createPersonasRouter(pool) {
       codigo_referido,
       utm_medium,
       utm_campaign,
-      codigo_unico,
-      codigo_canje,
-      codigo_alianza,
-      codigo,
       escalon_aplicado,
       numero_personas_grupo
-    } = req.body || {};
+    } = body;
 
     const utmSourceLimpio =
       limpiarTexto(utm_source, 120) ||
@@ -1369,13 +1368,8 @@ module.exports = function createPersonasRouter(pool) {
 
     const codigoReferidoLimpio = limpiarTexto(codigo_referido, 120);
 
-    // Código único exclusivo para alianza_codigos (nunca cae desde utm_source)
-    const codigoUnicoAlianza = extraerCodigoUnicoAlianza({
-      codigo_unico,
-      codigo_canje,
-      codigo_alianza,
-      codigo
-    });
+    // Código único exclusivo para alianza_codigos (nunca cae desde utm_source; soporta respaldo en body.metadata)
+    const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
 
     const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
@@ -1449,10 +1443,11 @@ module.exports = function createPersonasRouter(pool) {
         (generacion && String(generacion).trim()) ||
         null;
 
-      const referenciaAliado = codigoReferidoLimpio || utmSourceLimpio;
-      const aliRes = referenciaAliado ? await resolverAliadoPorCodigo(client, referenciaAliado) : null;
-      const utmSourceParaDb = utmSourceLimpio || aliRes?.codigo_canonico || null;
-      const codigoReferidoParaDb = codigoReferidoLimpio || aliRes?.codigo_canonico || utmSourceLimpio || null;
+      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+      const utmSourceParaDb = utmSourceLimpio || null;
+      const aliRes = codigoReferidoParaDb
+        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
+        : null;
 
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
