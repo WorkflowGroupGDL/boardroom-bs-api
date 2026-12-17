@@ -361,6 +361,7 @@ module.exports = function createPersonasRouter(pool) {
 
   async function registrarAtribucionSiAplica(client, {
     codigoReferido,
+    codigoAlianza = null,
     personaId = null,
     prospectoId = null,
     alumnoId = null,
@@ -378,6 +379,7 @@ module.exports = function createPersonasRouter(pool) {
     const cleanCodigo = limpiarTexto(codigoReferido || utmSource, 120);
     if (!cleanCodigo) return null;
 
+    const cleanCodigoAlianza = limpiarTexto(codigoAlianza, 120);
     const ali = await resolverAliadoPorCodigo(client, cleanCodigo);
     // Evita violar NOT NULL en atribuciones_referido.aliado_id si el código no corresponde a un aliado registrado
     if (!ali || !ali.aliado_id) {
@@ -426,8 +428,8 @@ module.exports = function createPersonasRouter(pool) {
         prId,
         aId,
         iId,
-        ali.codigo_canonico,
-        ali.codigo_capturado,
+        cleanCodigoAlianza || ali.codigo_canonico,
+        cleanCodigoAlianza || ali.codigo_capturado,
         email,
         limpiarTexto(nombreProspecto, 180),
         limpiarTexto(programaCodigo, 80),
@@ -878,6 +880,7 @@ module.exports = function createPersonasRouter(pool) {
       if (codigoReferidoParaDb || utmSourceParaDb) {
         atribucion = await registrarAtribucionSiAplica(client, {
           codigoReferido: codigoReferidoParaDb,
+          codigoAlianza: codigoUnicoAlianza,
           personaId: persona.persona_id,
           prospectoId: persona.persona_id,
           alumnoId: alumno?.alumno_id || null,
@@ -1191,6 +1194,7 @@ module.exports = function createPersonasRouter(pool) {
 
       const atribucion = await registrarAtribucionSiAplica(client, {
         codigoReferido: codigoReferidoParaDb,
+        codigoAlianza: codigoUnicoAlianza,
         personaId: persona.persona_id,
         prospectoId: persona.persona_id,
         alumnoId: alumno.alumno_id,
@@ -1257,7 +1261,7 @@ module.exports = function createPersonasRouter(pool) {
       if (codigoUnicoAlianza) {
         try {
           await alianzaService.encolarEvento({
-            idEvento: `inscripcion-programa-${inscripcion.inscripcion_id}`,
+            idEvento: `inscripcion-programa-${inscripcion.inscripcion_id}-${codigoUnicoAlianza}`,
             tipo: 'alumno.inscrito',
             codigo: codigoUnicoAlianza,
             datos: {
@@ -1602,6 +1606,7 @@ module.exports = function createPersonasRouter(pool) {
       if (codigoReferidoParaDb || utmSourceParaDb) {
         atribucionRegistrada = await registrarAtribucionSiAplica(client, {
           codigoReferido: codigoReferidoParaDb,
+          codigoAlianza: codigoUnicoAlianza,
           personaId,
           prospectoId: personaId,
           alumnoId,
