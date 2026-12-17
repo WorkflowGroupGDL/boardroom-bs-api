@@ -326,7 +326,7 @@ module.exports = function createPersonasRouter(pool) {
     if (!cleanCodigo) return null;
 
     const ali = await resolverAliadoPorCodigo(client, cleanCodigo);
-    if (!ali) return null;
+    if (!ali || !ali.aliado_id) return null;
 
     const pId = esUuid(personaId) ? String(personaId).trim() : null;
     const prId = esUuid(prospectoId) ? String(prospectoId).trim() : pId;
@@ -875,53 +875,53 @@ module.exports = function createPersonasRouter(pool) {
     const n = Number(val);
     return Number.isInteger(n) && n > 0 ? n : null;
   };
-  
+
   router.post('/inscripciones', async (req, res) => {
     const body = req.body || {};
     const nombre = limpiarTexto(body.nombre, 120);
     const apellidoPaterno = limpiarTexto(body.apellido_paterno, 120);
     const planId = parseEnteroPositivo(body.plan_id);
     const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
-  
+
     if (!nombre || !apellidoPaterno || !planId) {
       return res.status(400).json({
         ok: false,
         error: 'nombre, apellido_paterno y plan_id válido son obligatorios'
       });
     }
-  
+
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const codigoReferido = limpiarTexto(
       body.codigo_referido || body.codigo_alianza || body.utm_source,
       120
     );
-  
+
     const client = await pool.connect();
     let enTransaccion = false;
-  
+
     try {
       await client.query('BEGIN');
       enTransaccion = true;
-  
+
       const planRes = await client.query(
         `SELECT plan_id, clave_plan, nombre_plan
          FROM public.planes_estudio
          WHERE plan_id = $1`,
         [planId]
       );
-  
+
       if (!planRes.rows.length) {
         await client.query('ROLLBACK');
         enTransaccion = false;
         return res.status(404).json({ ok: false, error: 'Plan de estudios no encontrado' });
       }
-  
+
       const plan = planRes.rows[0];
-  
+
       const aliRes = codigoReferido ? await resolverAliadoPorCodigo(client, codigoReferido) : null;
       const utmSourceFinal =
         aliRes?.codigo_canonico || codigoReferido || limpiarTexto(body.utm_source, 120);
-  
+
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
         const existenteRes = await client.query(
@@ -935,7 +935,7 @@ module.exports = function createPersonasRouter(pool) {
           personaId = existenteRes.rows[0].persona_id;
         }
       }
-  
+
       let persona;
       if (personaId) {
         const updPersona = await client.query(
@@ -1007,7 +1007,7 @@ module.exports = function createPersonasRouter(pool) {
         );
         persona = insPersona.rows[0];
       }
-  
+
       let alumno;
       const alumnoExistente = await client.query(
         `SELECT *
@@ -1016,7 +1016,7 @@ module.exports = function createPersonasRouter(pool) {
          LIMIT 1`,
         [persona.persona_id]
       );
-  
+
       if (alumnoExistente.rows.length) {
         const updAlumno = await client.query(
           `UPDATE public.alumnos
@@ -1059,11 +1059,11 @@ module.exports = function createPersonasRouter(pool) {
         );
         alumno = insAlumno.rows[0];
       }
-  
+
       const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
       const estatusInscripcion =
         limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
-  
+
       const insProgRes = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
@@ -1086,9 +1086,9 @@ module.exports = function createPersonasRouter(pool) {
           utmSourceFinal
         ]
       );
-  
+
       const inscripcion = insProgRes.rows[0];
-  
+
       const atribucion = await registrarAtribucionSiAplica(client, {
         codigoReferido,
         personaId: persona.persona_id,
@@ -1107,7 +1107,7 @@ module.exports = function createPersonasRouter(pool) {
           ciclo_id: cicloId
         }
       });
-  
+
       if (atribucion) {
         await client.query(
           `UPDATE public.atribuciones_referido
@@ -1119,7 +1119,7 @@ module.exports = function createPersonasRouter(pool) {
           [alumno.alumno_id, inscripcion.inscripcion_id, atribucion.atribucion_id]
         );
       }
-  
+
       await registrarBitacora(client, {
         accion: 'inscribir_alumno_programa',
         entidad: 'inscripciones_programa',
@@ -1132,10 +1132,10 @@ module.exports = function createPersonasRouter(pool) {
           ciclo_id: cicloId
         }
       });
-  
+
       await client.query('COMMIT');
       enTransaccion = false;
-  
+
       let alianzaEventoEncolado = false;
       const codigoAlianzaNorm = normalizarCodigoAlianza(utmSourceFinal || '');
       if (codigoAlianzaNorm) {
@@ -1158,7 +1158,7 @@ module.exports = function createPersonasRouter(pool) {
           console.warn('Evento alumno.inscrito pendiente de reintento:', alianzaErr.message);
         }
       }
-  
+
       return res.status(201).json({
         ok: true,
         data: {
@@ -1183,7 +1183,7 @@ module.exports = function createPersonasRouter(pool) {
         }
       }
       console.error('Error en POST /inscripciones:', err);
-  
+
       if (err.code === '23505') {
         return res.status(409).json({
           ok: false,
@@ -1201,7 +1201,6 @@ module.exports = function createPersonasRouter(pool) {
       client.release();
     }
   });
-  
 
   router.post('/matricular', async (req, res) => {
     const body = req.body || {};
@@ -1492,65 +1491,67 @@ module.exports = function createPersonasRouter(pool) {
         );
 
         const aliadoId = aliadoRes.rows[0]?.aliado_id || null;
-        const codigoParaAtribucion = aliadoRes.rows[0]?.codigo_referido || referenciaParaAtribucion;
+        if (aliadoId) {
+          const codigoParaAtribucion = aliadoRes.rows[0]?.codigo_referido || referenciaParaAtribucion;
 
-        const atribucionRes = await client.query(
-          `INSERT INTO public.atribuciones_referido (
-             aliado_id,
-             codigo_referido,
-             prospecto_id,
-             alumno_id,
-             correo_prospecto,
-             nombre_prospecto,
-             programa_codigo,
-             origen_canal,
-             utm_source,
-             utm_medium,
-             utm_campaign,
-             metadata,
-             estatus_atribucion,
-             atribuido_at,
-             expira_at
-           )
-           VALUES (
-             $1::uuid,
-             $2,
-             $3::uuid,
-             $4::uuid,
-             $5,
-             $6,
-             $7,
-             'enlace',
-             $8,
-             $9,
-             $10,
-             $11::jsonb,
-             'activa',
-             NOW(),
-             NOW() + INTERVAL '8 days'
-           )
-           RETURNING *`,
-          [
-            aliadoId,
-            codigoParaAtribucion,
-            personaId,
-            alumnoId,
-            cleanEmail,
-            nombreCompleto || cleanEmail,
-            programaCodigo,
-            utmSourceLimpio || codigoAlianzaLimpio,
-            utm_medium ? String(utm_medium).trim() : null,
-            utm_campaign ? String(utm_campaign).trim() : null,
-            JSON.stringify({
-              inscripcion_id: inscripcionCreada.inscripcion_id,
-              plan_id: planIdNum,
-              ciclo_ingreso_id: cicloIdNum,
-              matricula,
-              codigo_alianza: codigoAlianzaLimpio || null
-            })
-          ]
-        );
-        atribucionRegistrada = atribucionRes.rows[0];
+          const atribucionRes = await client.query(
+            `INSERT INTO public.atribuciones_referido (
+               aliado_id,
+               codigo_referido,
+               prospecto_id,
+               alumno_id,
+               correo_prospecto,
+               nombre_prospecto,
+               programa_codigo,
+               origen_canal,
+               utm_source,
+               utm_medium,
+               utm_campaign,
+               metadata,
+               estatus_atribucion,
+               atribuido_at,
+               expira_at
+             )
+             VALUES (
+               $1::uuid,
+               $2,
+               $3::uuid,
+               $4::uuid,
+               $5,
+               $6,
+               $7,
+               'enlace',
+               $8,
+               $9,
+               $10,
+               $11::jsonb,
+               'activa',
+               NOW(),
+               NOW() + INTERVAL '8 days'
+             )
+             RETURNING *`,
+            [
+              aliadoId,
+              codigoParaAtribucion,
+              personaId,
+              alumnoId,
+              cleanEmail,
+              nombreCompleto || cleanEmail,
+              programaCodigo,
+              utmSourceLimpio || codigoAlianzaLimpio,
+              utm_medium ? String(utm_medium).trim() : null,
+              utm_campaign ? String(utm_campaign).trim() : null,
+              JSON.stringify({
+                inscripcion_id: inscripcionCreada.inscripcion_id,
+                plan_id: planIdNum,
+                ciclo_ingreso_id: cicloIdNum,
+                matricula,
+                codigo_alianza: codigoAlianzaLimpio || null
+              })
+            ]
+          );
+          atribucionRegistrada = atribucionRes.rows[0];
+        }
       }
 
       await client.query('COMMIT');
