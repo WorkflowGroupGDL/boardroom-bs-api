@@ -870,61 +870,72 @@ module.exports = function createPersonasRouter(pool) {
     }
   });
 
+  const parseEnteroPositivo = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+  
   router.post('/inscripciones', async (req, res) => {
     const body = req.body || {};
     const nombre = limpiarTexto(body.nombre, 120);
     const apellidoPaterno = limpiarTexto(body.apellido_paterno, 120);
     const planId = parseEnteroPositivo(body.plan_id);
     const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
-
-
-    const parseEnteroPositivo = (val) => {
-      const n = Number(val);
-      return Number.isInteger(n) && n > 0 ? n : null;
-    };
-
-
+  
     if (!nombre || !apellidoPaterno || !planId) {
       return res.status(400).json({
         ok: false,
         error: 'nombre, apellido_paterno y plan_id válido son obligatorios'
       });
     }
-
+  
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const codigoReferido = limpiarTexto(
       body.codigo_referido || body.codigo_alianza || body.utm_source,
       120
     );
-
+  
     const client = await pool.connect();
+    let enTransaccion = false;
+  
     try {
       await client.query('BEGIN');
-
+      enTransaccion = true;
+  
       const planRes = await client.query(
-        `SELECT plan_id, clave_plan, nombre_plan FROM public.planes_estudio WHERE plan_id = $1::uuid`,
+        `SELECT plan_id, clave_plan, nombre_plan
+         FROM public.planes_estudio
+         WHERE plan_id = $1`,
         [planId]
       );
+  
       if (!planRes.rows.length) {
         await client.query('ROLLBACK');
+        enTransaccion = false;
         return res.status(404).json({ ok: false, error: 'Plan de estudios no encontrado' });
       }
+  
       const plan = planRes.rows[0];
-
+  
       const aliRes = codigoReferido ? await resolverAliadoPorCodigo(client, codigoReferido) : null;
-      const utmSourceFinal = aliRes?.codigo_canonico || codigoReferido || limpiarTexto(body.utm_source, 120);
-
+      const utmSourceFinal =
+        aliRes?.codigo_canonico || codigoReferido || limpiarTexto(body.utm_source, 120);
+  
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
         const existenteRes = await client.query(
-          `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = LOWER($1) LIMIT 1`,
+          `SELECT persona_id
+           FROM public.personas
+           WHERE LOWER(email_personal) = LOWER($1)
+           LIMIT 1`,
           [emailPersonal]
         );
         if (existenteRes.rows.length) {
           personaId = existenteRes.rows[0].persona_id;
         }
       }
-
+  
       let persona;
       if (personaId) {
         const updPersona = await client.query(
@@ -996,13 +1007,16 @@ module.exports = function createPersonasRouter(pool) {
         );
         persona = insPersona.rows[0];
       }
-
+  
       let alumno;
       const alumnoExistente = await client.query(
-        `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
+        `SELECT *
+         FROM public.alumnos
+         WHERE persona_id = $1::uuid
+         LIMIT 1`,
         [persona.persona_id]
       );
-
+  
       if (alumnoExistente.rows.length) {
         const updAlumno = await client.query(
           `UPDATE public.alumnos
@@ -1045,15 +1059,16 @@ module.exports = function createPersonasRouter(pool) {
         );
         alumno = insAlumno.rows[0];
       }
-
+  
       const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
-      const estatusInscripcion = limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
-
+      const estatusInscripcion =
+        limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
+  
       const insProgRes = await client.query(
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
          )
-         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, CURRENT_DATE, $6)
+         VALUES ($1::uuid, $2, $3, $4, $5, CURRENT_DATE, $6)
          ON CONFLICT (alumno_id, plan_id)
          DO UPDATE SET
            ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
@@ -1071,9 +1086,9 @@ module.exports = function createPersonasRouter(pool) {
           utmSourceFinal
         ]
       );
-
+  
       const inscripcion = insProgRes.rows[0];
-
+  
       const atribucion = await registrarAtribucionSiAplica(client, {
         codigoReferido,
         personaId: persona.persona_id,
@@ -1092,7 +1107,7 @@ module.exports = function createPersonasRouter(pool) {
           ciclo_id: cicloId
         }
       });
-
+  
       if (atribucion) {
         await client.query(
           `UPDATE public.atribuciones_referido
@@ -1104,7 +1119,7 @@ module.exports = function createPersonasRouter(pool) {
           [alumno.alumno_id, inscripcion.inscripcion_id, atribucion.atribucion_id]
         );
       }
-
+  
       await registrarBitacora(client, {
         accion: 'inscribir_alumno_programa',
         entidad: 'inscripciones_programa',
@@ -1117,9 +1132,10 @@ module.exports = function createPersonasRouter(pool) {
           ciclo_id: cicloId
         }
       });
-
+  
       await client.query('COMMIT');
-
+      enTransaccion = false;
+  
       let alianzaEventoEncolado = false;
       const codigoAlianzaNorm = normalizarCodigoAlianza(utmSourceFinal || '');
       if (codigoAlianzaNorm) {
@@ -1142,7 +1158,7 @@ module.exports = function createPersonasRouter(pool) {
           console.warn('Evento alumno.inscrito pendiente de reintento:', alianzaErr.message);
         }
       }
-
+  
       return res.status(201).json({
         ok: true,
         data: {
@@ -1159,11 +1175,25 @@ module.exports = function createPersonasRouter(pool) {
         alianza_evento_encolado: alianzaEventoEncolado
       });
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (enTransaccion) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackErr) {
+          console.error('Error en ROLLBACK:', rollbackErr.message);
+        }
+      }
+      console.error('Error en POST /inscripciones:', err);
+  
       if (err.code === '23505') {
         return res.status(409).json({
           ok: false,
           error: 'Ya existe un registro duplicado de persona, matrícula o inscripción'
+        });
+      }
+      if (err.code === '22P02') {
+        return res.status(400).json({
+          ok: false,
+          error: `Formato inválido en parámetro o campo: ${err.message}`
         });
       }
       return res.status(500).json({ ok: false, error: err.message });
@@ -1171,6 +1201,7 @@ module.exports = function createPersonasRouter(pool) {
       client.release();
     }
   });
+  
 
   router.post('/matricular', async (req, res) => {
     const body = req.body || {};
