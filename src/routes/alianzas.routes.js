@@ -825,7 +825,60 @@ module.exports = function createAlianzasRouter(pool) {
     }
   });
 
-  router.patch('/comisiones/:comisionId', async (req, res) => {
+    router.post('/comisiones/aprobar-disponibles', async (req, res) => {
+    const body = req.body || {};
+    const aliadoId = esUuid(body.aliado_id) ? String(body.aliado_id).trim() : null;
+    const incluirNoVencidas = normalizarBooleano(body.forzar_todas, false);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const condiciones = [
+        `estatus = 'pendiente'`
+      ];
+      const valores = [];
+
+      if (!incluirNoVencidas) {
+        condiciones.push(`(disponible_desde IS NULL OR disponible_desde <= NOW())`);
+      }
+
+      if (aliadoId) {
+        valores.push(aliadoId);
+        condiciones.push(`aliado_id = $${valores.length}::uuid`);
+      }
+
+      const { rows } = await client.query(
+        `UPDATE public.comisiones_aliado
+         SET estatus = 'aprobada',
+             aprobada_at = COALESCE(aprobada_at, NOW()),
+             updated_at = NOW()
+         WHERE ${condiciones.join(' AND ')}
+         RETURNING *`,
+        valores
+      );
+
+      await client.query('COMMIT');
+
+      const montoAprobado = Number(
+        rows.reduce((acc, row) => acc + Number(row.monto_comision || 0), 0).toFixed(2)
+      );
+
+      return res.json({
+        ok: true,
+        aprobadas_count: rows.length,
+        monto_aprobado: montoAprobado,
+        data: rows
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+router.patch('/comisiones/:comisionId', async (req, res) => {
     const { comisionId } = req.params;
     if (!esUuid(comisionId)) {
       return res.status(400).json({ ok: false, error: 'comisionId inválido' });
