@@ -6,6 +6,12 @@ const {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+function parseEnteroPositivo(val) {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
 }
@@ -633,8 +639,8 @@ module.exports = function createFinanzasRouter(pool) {
   router.post('/cargos', async (req, res) => {
     const body = req.body || {};
     const inscripcionId = esUuid(body.inscripcion_id) ? String(body.inscripcion_id).trim() : null;
-    const conceptoId = esUuid(body.concepto_id) ? String(body.concepto_id).trim() : null;
-    const cicloId = esUuid(body.ciclo_id) ? String(body.ciclo_id).trim() : null;
+    const conceptoId = parseEnteroPositivo(body.concepto_id);
+    const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
 
     if (!inscripcionId) {
       return res.status(400).json({ ok: false, error: 'inscripcion_id válido es obligatorio' });
@@ -654,9 +660,9 @@ module.exports = function createFinanzasRouter(pool) {
       }
 
       let concepto = null;
-      if (conceptoId) {
+      if (conceptoId !== null) {
         const cRes = await client.query(
-          `SELECT * FROM public.conceptos_cobro WHERE concepto_id = $1::uuid`,
+          `SELECT * FROM public.conceptos_cobro WHERE concepto_id = $1::int`,
           [conceptoId]
         );
         if (!cRes.rows.length) {
@@ -719,7 +725,7 @@ module.exports = function createFinanzasRouter(pool) {
            fecha_vencimiento, estatus
          )
          VALUES (
-           $1::uuid, $2::uuid, $3::uuid, $4, $5,
+           $1::uuid, $2::int, $3::int, $4, $5,
            $6::numeric, $7::numeric, $8::numeric, $9::numeric, 0, $10::numeric,
            COALESCE($11::date, CURRENT_DATE + INTERVAL '15 days'),
            CASE WHEN $10::numeric <= 0 THEN 'pagado' ELSE 'pendiente' END
