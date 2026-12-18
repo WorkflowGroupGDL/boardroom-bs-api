@@ -366,8 +366,18 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
   );
 
   const aliado = aliadoRes.rows[0] || null;
-  const codigoCanonico = codigoAlianzaNorm || aliado?.codigo_referido || codigoLimpio;
-  const diasVigencia = Math.max(1, Math.min(365, Number(aliado?.dias_garantia || vigenciaDias || 8)));
+  if (!aliado?.aliado_id) {
+    return {
+      aliado_encontrado: false,
+      codigo_capturado: codigoLimpio,
+      codigo_alianza: codigoAlianzaNorm || null,
+      atribucion: null,
+      motivo_omitido: 'aliado_no_encontrado'
+    };
+  }
+
+  const codigoCanonico = codigoAlianzaNorm || aliado.codigo_referido || codigoLimpio;
+  const diasVigencia = Math.max(1, Math.min(365, Number(aliado.dias_garantia || vigenciaDias || 8)));
   const emailNorm = correoProspecto ? String(correoProspecto).trim().toLowerCase() : null;
 
   if (personaId || emailNorm) {
@@ -431,7 +441,7 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
      )
      RETURNING *`,
     [
-      aliado?.aliado_id || null,
+      aliado.aliado_id,
       personaId || null,
       alumnoId || null,
       inscripcionCdId || null,
@@ -455,11 +465,12 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
   );
 
   return {
-    aliado_encontrado: Boolean(aliado),
+    aliado_encontrado: true,
     aliado,
     atribucion: atribRes.rows[0]
   };
 }
+
 
 
 module.exports = function createCursosDiplomadosRouter(pool) {
