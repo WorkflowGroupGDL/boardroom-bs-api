@@ -109,6 +109,27 @@ function extraerCodigoUnicoAlianza(body = {}) {
   return (norm || candidato).toUpperCase();
 }
 
+async function hsRequest(url, token, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+
+  const rawText = await res.text();
+  let data = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = { raw: rawText };
+  }
+
+  return { ok: res.ok, status: res.status, data };
+}
+
 async function enviarAHubSpot({
   email,
   nombre,
@@ -123,140 +144,187 @@ async function enviarAHubSpot({
   codigoReferido,
   rfc,
   tipoPersona,
-  curp
+  curp,
+  overwritePassword = false,
 }) {
   const token = process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN;
   if (!token) {
-    throw new Error('Falta HUBSPOT_ACCESS_TOKEN en las variables de entorno');
+    throw new Error('Falta HUBSPOT_ACCESS_TOKEN o HUBSPOT_TOKEN en variables de entorno');
   }
 
-  const cleanEmail = email.trim().toLowerCase();
-  const crearDeals = process.env.HUBSPOT_CREAR_DEALS === 'true';
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) {
+    throw new Error('Email requerido para sincronizar con HubSpot');
+  }
 
-  const contactProperties = {
+  const baseProperties = {
     email: cleanEmail,
     firstname: nombre || '',
     lastname: apellido || '',
     phone: telefono || '',
-    ...(passwordHash ? { password_hash: passwordHash, military_status: 'Activo' } : {}),
-    ...(curp ? { curp } : {}),
-    ...(rfc ? { rfc } : {}),
-    ...(tipoPersona ? { tipo_persona: tipoPersona } : {})
   };
 
-  const contactRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ properties: contactProperties })
-  });
+  const extendedProperties = {
+    ...(matricula ? { matricula_escolar: String(matricula) } : {}),
+    ...(utmSource ? { utm_source: String(utmSource) } : {}),
+    ...(codigoReferido ? { codigo_referido: String(codigoReferido) } : {}),
+    ...(rfc ? { rfc: String(rfc).toUpperCase() } : {}),
+    ...(tipoPersona ? { tipo_persona: String(tipoPersona) } : {}),
+    ...(curp ? { curp: String(curp).toUpperCase() } : {}),
+    ...(passwordHash ? { password_hash: String(passwordHash), military_status: 'Activo' } : {}),
+  };
 
-  let contactId = null;
-  const contactData = await contactRes.json();
-
-  if (contactRes.ok) {
-    contactId = String(contactData.id);
-  } else if (contactRes.status === 409) {
-    const searchRes = await fetch('https://api.hubapi.com/crm/v3/objects/contacts/search', {
+  const createRes = await hsRequest(
+    'https://api.hubapi.com/crm/v3/objects/contacts',
+    token,
+    {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
       body: JSON.stringify({
-        filterGroups: [
-          {
-            filters: [{ propertyName: 'email', operator: 'EQ', value: cleanEmail }]
-          }
-        ],
-        limit: 1
-      })
-    });
-    const searchData = await searchRes.json();
-    contactId = searchData?.results?.[0]?.id ? String(searchData.results[0].id) : null;
+        properties: { ...baseProperties, ...extendedProperties },
+      }),
+    }
+  );
 
-    if (contactId) {
-      const updateRes = await fetch(
+  if (createRes.ok) {
+    return {
+      contactId: String(createRes.data.id),
+      dealId: null,
+      stage: null,
+      action: 'created',
+      inscripcionId,
+      planId,
+      generacion,
+    };
+  }
+
+  // Contacto ya existe: buscar, actualizar y preservar password_hash salvo overwritePassword
+  if (createRes.status === 409) {
+    const searchRes = await hsRequest(
+      'https://api.hubapi.com/crm/v3/objects/contacts/search',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          filterGroups: [
+            {
+              filters: [{ propertyName: 'email', operator: 'EQ', value: cleanEmail }],
+            },
+          ],
+          properties: ['email', 'password_hash'],
+          limit: 1,
+        }),
+      }
+    );
+
+    const existing = searchRes.data?.results?.[0];
+    if (!existing?.id) {
+      throw new Error(`HubSpot 409 sin contacto en search: ${JSON.stringify(searchRes.data)}`);
+    }
+
+    const contactId = String(existing.id);
+    const patchProperties = { ...baseProperties, ...extendedProperties };
+
+    if (passwordHash && existing.properties?.password_hash && !overwritePassword) {
+      delete patchProperties.password_hash;
+    }
+
+    const patchRes = await hsRequest(
+      `https://api.hubapi.com/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+      token,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ properties: patchProperties }),
+      }
+    );
+
+    if (!patchRes.ok) {
+      console.error('HubSpot PATCH falló con propiedades extendidas, reintentando base:', patchRes.status, patchRes.data);
+      const patchBaseRes = await hsRequest(
         `https://api.hubapi.com/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+        token,
         {
           method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ properties: contactProperties })
+          body: JSON.stringify({ properties: baseProperties }),
         }
       );
-
-      if (!updateRes.ok) {
-        const updateErr = await updateRes.text();
-        throw new Error(`Error actualizando contacto HubSpot (${updateRes.status}): ${updateErr}`);
+      if (!patchBaseRes.ok) {
+        throw new Error(`HubSpot PATCH base falló: ${JSON.stringify(patchBaseRes.data)}`);
       }
     }
-  } else {
-    throw new Error(`Error contacto HubSpot (${contactRes.status}): ${JSON.stringify(contactData)}`);
-  }
 
-  let dealId = 'omitido_sin_scope_deals';
-  let stage = null;
-
-  if (crearDeals) {
-    const dealProperties = {
-      dealname: `${nombre || cleanEmail} - Plan ${planId}${generacion ? ` (${generacion})` : ''}`
+    return {
+      contactId,
+      dealId: null,
+      stage: null,
+      action: 'updated',
+      inscripcionId,
+      planId,
+      generacion,
     };
-    if (process.env.HUBSPOT_PIPELINE_ID) {
-      dealProperties.pipeline = process.env.HUBSPOT_PIPELINE_ID;
-    }
-    if (process.env.HUBSPOT_STAGE_INSCRITO) {
-      dealProperties.dealstage = process.env.HUBSPOT_STAGE_INSCRITO;
-    }
-
-    const dealRes = await fetch('https://api.hubapi.com/crm/v3/objects/deals', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ properties: dealProperties })
-    });
-
-    const dealData = await dealRes.json();
-    if (!dealRes.ok) {
-      throw new Error(`Error deal HubSpot (${dealRes.status}): ${JSON.stringify(dealData)}`);
-    }
-
-    dealId = String(dealData.id);
-    stage = dealData.properties?.dealstage || null;
-
-    if (contactId) {
-      const assocRes = await fetch(
-        `https://api.hubapi.com/crm/v3/objects/deals/${encodeURIComponent(dealId)}/associations/contacts/${encodeURIComponent(contactId)}/3`,
-        {
-          method: 'PUT',
-          headers: { Authorization: `Bearer ${token}` }
-        }
-      );
-      if (!assocRes.ok) {
-        const assocErr = await assocRes.text();
-        console.warn('No se pudo asociar deal con contacto en HubSpot:', assocRes.status, assocErr);
-      }
-    }
   }
 
-  return {
-    contactId: contactId || null,
-    dealId,
-    stage,
-    inscripcionId,
-    matricula,
-    planId,
-    generacion,
-    utm_source: utmSource || null,
-    codigo_referido: codigoReferido || utmSource || null
-  };
+  // Fallback si alguna propiedad personalizada no existe o tiene tipo distinto en HubSpot
+  if (createRes.status === 400) {
+    console.error('HubSpot POST 400 con propiedades extendidas, reintentando con password_hash:', createRes.data);
+
+    if (passwordHash) {
+      const retryHashRes = await hsRequest(
+        'https://api.hubapi.com/crm/v3/objects/contacts',
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            properties: {
+              ...baseProperties,
+              password_hash: String(passwordHash),
+              military_status: 'Activo',
+            },
+          }),
+        }
+      );
+
+      if (retryHashRes.ok) {
+        return {
+          contactId: String(retryHashRes.data.id),
+          dealId: null,
+          stage: null,
+          action: 'created_with_password_only',
+          inscripcionId,
+          planId,
+          generacion,
+        };
+      }
+    }
+
+    const retryBaseRes = await hsRequest(
+      'https://api.hubapi.com/crm/v3/objects/contacts',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({ properties: baseProperties }),
+      }
+    );
+
+    if (retryBaseRes.ok) {
+      return {
+        contactId: String(retryBaseRes.data.id),
+        dealId: null,
+        stage: null,
+        action: 'created_base_only',
+        inscripcionId,
+        planId,
+        generacion,
+      };
+    }
+
+    throw new Error(`HubSpot POST 400 fallback falló: ${JSON.stringify(retryBaseRes.data)}`);
+  }
+
+  throw new Error(`HubSpot POST ${createRes.status}: ${JSON.stringify(createRes.data)}`);
 }
+
+module.exports = { enviarAHubSpot };
+
 
 module.exports = function createPersonasRouter(pool) {
   const router = express.Router();
