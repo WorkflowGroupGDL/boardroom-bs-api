@@ -337,6 +337,7 @@ function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, utm_source }) {
 
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
+  codigoAlianza = null,
   personaId,
   alumnoId,
   inscripcionCdId,
@@ -346,25 +347,42 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
   utmSource,
   utmMedium,
   utmCampaign,
+  vigenciaDias = 8,
   metadata = {}
 }) {
-  const codigoLimpio = limpiarCodigoReferido(codigoReferido || utmSource);
+  const codigoLimpio = limpiarCodigoReferido(codigoReferido || codigoAlianza || utmSource);
   if (!codigoLimpio) return null;
+
+  const codigoAlianzaNorm = codigoAlianza ? limpiarCodigoReferido(codigoAlianza) : null;
 
   const aliadoRes = await client.query(
     `SELECT aliado_id, codigo_referido, nombre_aliado, tipo_comision, valor_comision, base_calculo, dias_garantia
      FROM public.aliados_comerciales
      WHERE UPPER(codigo_referido) = UPPER($1)
+        OR ($2::text IS NOT NULL AND UPPER(codigo_referido) = UPPER($2))
         OR (LOWER($1) = 'trantiaxbbs' AND UPPER(codigo_referido) = 'TRANTIA-BBS')
      LIMIT 1`,
-    [codigoLimpio]
+    [codigoLimpio, codigoAlianzaNorm]
   );
 
-  if (!aliadoRes.rows.length) {
-    return { aliado_encontrado: false, codigo_capturado: codigoLimpio };
-  }
+  const aliado = aliadoRes.rows[0] || null;
+  const codigoCanonico = codigoAlianzaNorm || aliado?.codigo_referido || codigoLimpio;
+  const diasVigencia = Math.max(1, Math.min(365, Number(aliado?.dias_garantia || vigenciaDias || 8)));
+  const emailNorm = correoProspecto ? String(correoProspecto).trim().toLowerCase() : null;
 
-  const aliado = aliadoRes.rows[0];
+  if (personaId || emailNorm) {
+    await client.query(
+      `UPDATE public.atribuciones_referido
+       SET es_ultima_atribucion = FALSE,
+           updated_at = NOW()
+       WHERE es_ultima_atribucion = TRUE
+         AND (
+           ($1::uuid IS NOT NULL AND (persona_id = $1::uuid OR prospecto_id = $1::uuid))
+           OR ($2::text IS NOT NULL AND LOWER(correo_prospecto) = LOWER($2))
+         )`,
+      [personaId || null, emailNorm]
+    );
+  }
 
   const atribRes = await client.query(
     `INSERT INTO public.atribuciones_referido (
@@ -396,48 +414,53 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
        $3::uuid,
        $4::uuid,
        $5,
-       $5,
        $6,
        $7,
        $8,
-       'enlace',
        $9,
        $10,
        $11,
-       $12::jsonb,
-       'activa',
+       $12,
+       $13,
+       $14::jsonb,
+       'inscrito',
        NOW(),
        NOW(),
-       NOW() + INTERVAL '8 days',
+       NOW() + ($15::int || ' days')::interval,
        TRUE
      )
      RETURNING *`,
     [
-      aliado.aliado_id,
-      personaId,
+      aliado?.aliado_id || null,
+      personaId || null,
       alumnoId || null,
       inscripcionCdId || null,
-      aliado.codigo_referido,
-      correoProspecto || null,
+      codigoCanonico,
+      codigoLimpio,
+      emailNorm,
       nombreProspecto || null,
       programaCodigo || null,
-      utmSource || codigoLimpio,
+      codigoAlianzaNorm ? 'codigo_referido' : 'enlace',
+      utmSource || codigoCanonico,
       utmMedium || null,
       utmCampaign || null,
       JSON.stringify({
         ...metadata,
         canal: 'cursos_diplomados_inscripcion',
-        inscripcion_cd_id: inscripcionCdId
-      })
+        inscripcion_cd_id: inscripcionCdId,
+        codigo_alianza: codigoAlianzaNorm || null
+      }),
+      diasVigencia
     ]
   );
 
   return {
-    aliado_encontrado: true,
+    aliado_encontrado: Boolean(aliado),
     aliado,
     atribucion: atribRes.rows[0]
   };
 }
+
 
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
@@ -1316,6 +1339,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
       const atribucionAlianza = await registrarAtribucionAlianzaEnInscripcion(client, {
         codigoReferido: referenciaParaAtribucion,
+        codigoAlianza: codigoAlianzaLimpio,
         personaId,
         alumnoId,
         inscripcionCdId: inscripcion.inscripcion_cd_id,
@@ -1333,7 +1357,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           folio_inscripcion: folioInscripcion,
           codigo_alianza: codigoAlianzaLimpio || null
         }
-      });
+      });      
 
       await client.query('COMMIT');
 
