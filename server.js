@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const rateLimit = require('express-rate-limit');
 const hubspot = require('@hubspot/api-client');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
@@ -31,13 +32,40 @@ const pool = new Pool({
   ssl: DB_SSL ? { rejectUnauthorized: false } : false,
 });
 
-app.use(cors({
-  origin: '*',
+const allowedOrigins = new Set([
+  'https://boardroom-business.school',
+  'https://www.boardroom-business.school',
+  'http://localhost:3000',
+  'http://localhost:5500',
+  'http://127.0.0.1:5500',
+]);
+
+const corsOptions = {
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Origen no permitido por CORS'));
+  },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key', 'X-Referral-Source'],
-}));
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 app.use(express.json({ limit: '5mb' }));
+
+const publicAdmissionLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    ok: false,
+    error: 'Demasiadas solicitudes de registro. Intenta de nuevo en unos minutos.',
+  },
+});
 
 const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
 const hubspotClient = new hubspot.Client({
@@ -274,8 +302,8 @@ async function registrarContactoWeb(req, res) {
   }
 }
 
-app.post('/api/register', registrarContactoWeb);
-app.post('/api/reginhouse', registrarContactoWeb);
+app.post('/api/register', publicAdmissionLimiter, registrarContactoWeb);
+app.post('/api/reginhouse', publicAdmissionLimiter, registrarContactoWeb);
 
 // ==========================================
 // ENDPOINT: GET /api/catalogos-registro
@@ -1106,6 +1134,20 @@ const constanciasRoutes = require('./src/routes/constancias.routes')(pool);
 app.use('/api/constancias', apiKeyAuth, constanciasRoutes);
 
 const personasRoutes = require('./src/routes/personas.routes')(pool);
+
+// Rutas públicas de admisiones y catálogo (SIN x-api-key)
+const publicPersonasRouter = express.Router();
+publicPersonasRouter.get('/catalogo-inscripcion', (req, res, next) => {
+  req.url = '/catalogo-inscripcion';
+  return personasRoutes(req, res, next);
+});
+publicPersonasRouter.post('/registro-alumno-db', publicAdmissionLimiter, (req, res, next) => {
+  req.url = '/registro-alumno-db';
+  return personasRoutes(req, res, next);
+});
+app.use('/api/personas', publicPersonasRouter);
+
+// Resto de /api/personas protegido (SÍ requiere x-api-key)
 app.use('/api/personas', apiKeyAuth, personasRoutes);
 
 const operacionCeRoutes = require('./src/routes/operacion_ce.routes')(pool);
@@ -1130,7 +1172,7 @@ const newslettersRoutes = require('./src/routes/newsletters.routes')(pool);
 app.use('/api/newsletters', newslettersRoutes);
 
 const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
-app.use('/api', registroAlumnoRoutes);
+app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
@@ -1138,8 +1180,11 @@ app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Manejo centralizado de errores JSON o inesperados
+// Manejo centralizado de errores CORS, JSON o inesperados
 app.use((err, _req, res, _next) => {
+  if (err && err.message === 'Origen no permitido por CORS') {
+    return res.status(403).json({ ok: false, error: err.message });
+  }
   if (err?.type === 'entity.parse.failed') {
     return res.status(400).json({ ok: false, error: 'JSON inválido en el cuerpo de la petición' });
   }
