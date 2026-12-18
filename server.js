@@ -1163,6 +1163,16 @@ const titulacionRoutes = require('./src/routes/titulacion.routes')(pool);
 app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
 
 const cursosDiplomadosRoutes = require('./src/routes/cursos_diplomados.routes')(pool);
+
+// Ruta pública de inscripción desde cursos-detalles.html y diplomados-detalles.html (SIN x-api-key)
+const publicCursosDiplomadosRouter = express.Router();
+publicCursosDiplomadosRouter.post('/inscripciones', publicAdmissionLimiter, (req, res, next) => {
+  req.url = '/inscripciones';
+  return cursosDiplomadosRoutes(req, res, next);
+});
+app.use('/api/cursos-diplomados', publicCursosDiplomadosRouter);
+
+// Resto de /api/cursos-diplomados protegido (SÍ requiere x-api-key)
 app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
 
 const cohortesRoutes = require('./src/routes/cohortes.routes')(pool);
