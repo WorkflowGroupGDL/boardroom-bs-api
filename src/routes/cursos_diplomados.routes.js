@@ -317,10 +317,11 @@ function limpiarCodigoReferido(val) {
   return s ? s.slice(0, 120) : null;
 }
 
-function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, utm_source }) {
+function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, codigo_referido, utm_source }) {
   const candidatoDirecto =
     (typeof codigo_alianza === 'string' && codigo_alianza.trim() ? codigo_alianza.trim() : null) ||
-    (typeof codigo === 'string' && codigo.trim() ? codigo.trim() : null);
+    (typeof codigo === 'string' && codigo.trim() ? codigo.trim() : null) ||
+    (typeof codigo_referido === 'string' && codigo_referido.trim() ? codigo_referido.trim() : null);
 
   if (candidatoDirecto) {
     const norm = normalizarCodigoAlianza(candidatoDirecto);
@@ -334,6 +335,7 @@ function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, utm_source }) {
 
   return null;
 }
+
 
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
@@ -1149,6 +1151,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       const codigoAlianzaLimpio = extraerCodigoAlianzaCurso({
         codigo_alianza: body.codigo_alianza,
         codigo: body.codigo,
+        codigo_referido: body.codigo_referido,
         utm_source: utmSourceCapturado
       });
 
@@ -1302,7 +1305,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           costoPactado,
           descuentoAplicado,
           curso.moneda || 'MXN',
-          body.observaciones ? String(body.observaciones).trim() : null,
+          (body.observaciones ?? body.notas) ? String(body.observaciones ?? body.notas).trim() : null,
           utmSourceCapturado || codigoAlianzaLimpio
         ]
       );
