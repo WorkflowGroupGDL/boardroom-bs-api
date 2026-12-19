@@ -55,7 +55,9 @@ function createTenantAuthMiddleware(pool, options = {}) {
   const {
     allowUnauthenticated = true,
     adminHeaderName = 'x-admin-token',
-    adminEnvVar = 'ADMIN_API_TOKEN'
+    adminEnvVar = 'ADMIN_API_TOKEN',
+    masterKeyEnvVar = 'API_KEY',
+    allowMasterKeyFallback = false
   } = options;
 
   return async function tenantAuthMiddleware(req, res, next) {
@@ -64,32 +66,44 @@ function createTenantAuthMiddleware(pool, options = {}) {
 
     const rawApiKey = extraerApiKey(req);
 
-    // 1. Autenticación por API Key de franquicia (tenant restringido)
+    // 1. Autenticación por API Key de franquicia en public.franquicia_api_keys
     if (rawApiKey) {
       try {
         const keyHash = hashApiKey(rawApiKey);
-        const prefix = rawApiKey.slice(0, 16);
+        const prefix = rawApiKey.slice(0, 24);
 
         const { rows } = await pool.query(
           `SELECT
-             id AS franquicia_id,
-             nombre,
-             slug,
-             codigo_referido,
-             estatus,
-             scopes,
-             metadata
-           FROM public.franquicias
-           WHERE api_key_hash = $1
-             AND (api_key_prefix IS NULL OR api_key_prefix = $2)
+             k.id AS key_id,
+             k.key_prefix,
+             k.scopes AS key_scopes,
+             f.id AS franquicia_id,
+             f.nombre,
+             f.slug,
+             f.codigo_referido,
+             f.estatus,
+             f.comision_pct,
+             f.config_json,
+             f.metadata
+           FROM public.franquicia_api_keys k
+           JOIN public.franquicias f ON f.id = k.franquicia_id
+           WHERE k.key_hash = $1
+             AND k.activa = TRUE
            LIMIT 1`,
-          [keyHash, prefix]
+          [keyHash]
         );
 
         if (!rows.length) {
+          const masterKey = String(process.env[masterKeyEnvVar] || '').trim();
+          if (allowMasterKeyFallback && masterKey && rawApiKey === masterKey) {
+            req.tenant = null;
+            req.tenantAuthMode = 'master_key';
+            return next();
+          }
+
           return res.status(401).json({
             ok: false,
-            error: 'API Key de franquicia inválida'
+            error: 'API Key de franquicia inválida o inactiva'
           });
         }
 
@@ -101,20 +115,32 @@ function createTenantAuthMiddleware(pool, options = {}) {
           });
         }
 
-        const scopes = normalizarScopes(franq.scopes);
+        const scopes = normalizarScopes(franq.key_scopes);
         req.tenant = {
+          key_id: franq.key_id,
+          key_prefix: franq.key_prefix || prefix,
           franquicia_id: franq.franquicia_id,
+          franquicia_nombre: franq.nombre,
           nombre: franq.nombre,
           slug: franq.slug,
           codigo_referido: franq.codigo_referido,
           estatus: franq.estatus,
+          comision_pct: franq.comision_pct,
+          config_json: franq.config_json || {},
           scopes,
           metadata: franq.metadata || {}
         };
         req.tenantAuthMode = 'api_key';
+
+        pool
+          .query('UPDATE public.franquicia_api_keys SET last_used_at = NOW() WHERE id = $1', [
+            franq.key_id
+          ])
+          .catch(() => {});
+
         return next();
       } catch (err) {
-        console.error('Error en tenantAuthMiddleware (api_key):', err);
+        console.error('Error en tenantAuthMiddleware (franquicia_api_keys):', err);
         return res.status(500).json({
           ok: false,
           error: 'Error verificando credenciales de franquicia'
@@ -122,7 +148,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
       }
     }
 
-    // 2. Autenticación administrativa / matriz (sin restricción de tenant)
+    // 2. Autenticación administrativa / matriz
     const adminTokenEnv = String(process.env[adminEnvVar] || '').trim();
     const adminTokenReq = String(req.headers[adminHeaderName] || '').trim();
     if (adminTokenEnv && adminTokenReq && adminTokenReq === adminTokenEnv) {
@@ -179,6 +205,13 @@ function createTenantAuthMiddleware(pool, options = {}) {
   };
 }
 
+function requireTenantApiKey(req, res, next) {
+  if (req.tenantAuthMode !== 'api_key' || !req.tenant) {
+    return res.status(401).json({ ok: false, error: 'Se requiere x-api-key de franquicia' });
+  }
+  return next();
+}
+
 function requireTenantScope(requiredScope) {
   return function checkScope(req, res, next) {
     if (req.tenantAuthMode === 'admin' || req.tenantAuthMode === 'session_admin') {
@@ -199,7 +232,9 @@ function requireTenantScope(requiredScope) {
 
 module.exports = {
   createTenantAuthMiddleware,
+  requireTenantApiKey,
   requireTenantScope,
+  requireScope: requireTenantScope,
   hashApiKey,
   extraerApiKey
 };

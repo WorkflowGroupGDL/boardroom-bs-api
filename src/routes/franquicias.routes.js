@@ -4,6 +4,7 @@ const { requireTenantScope, hashApiKey } = require('../middleware/tenantAuth');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ESTATUS_VALIDOS = ['activa', 'suspendida', 'inactiva'];
+const DEFAULT_SCOPES = ['read:inscripciones', 'write:inscripciones'];
 
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
@@ -31,29 +32,50 @@ function generarApiKeyFranquicia() {
 }
 
 function normalizarScopes(scopesRaw) {
-  const defaultScopes = ['read:inscripciones', 'write:inscripciones'];
-  if (!scopesRaw) return defaultScopes;
+  if (!scopesRaw) return DEFAULT_SCOPES;
   if (Array.isArray(scopesRaw)) {
-    const limpios = scopesRaw.map((s) => String(s).trim()).filter(Boolean);
-    return limpios.length ? limpios : defaultScopes;
+    const limpios = [...new Set(scopesRaw.map((s) => String(s).trim()).filter(Boolean))];
+    return limpios.length ? limpios : DEFAULT_SCOPES;
   }
   if (typeof scopesRaw === 'string') {
     try {
       const parsed = JSON.parse(scopesRaw);
       if (Array.isArray(parsed)) {
-        const limpios = parsed.map((s) => String(s).trim()).filter(Boolean);
-        return limpios.length ? limpios : defaultScopes;
+        const limpios = [...new Set(parsed.map((s) => String(s).trim()).filter(Boolean))];
+        return limpios.length ? limpios : DEFAULT_SCOPES;
       }
     } catch {
-      const limpios = scopesRaw.split(',').map((s) => String(s).trim()).filter(Boolean);
-      return limpios.length ? limpios : defaultScopes;
+      const limpios = [...new Set(scopesRaw.split(',').map((s) => String(s).trim()).filter(Boolean))];
+      return limpios.length ? limpios : DEFAULT_SCOPES;
     }
   }
-  return defaultScopes;
+  return DEFAULT_SCOPES;
 }
 
 function esAdminMatriz(req) {
   return req?.tenantAuthMode === 'admin' || req?.tenantAuthMode === 'session_admin';
+}
+
+async function insertarApiKeyEnTabla(clientOrPool, { franquiciaId, scopes, activa = true }) {
+  const apiKeyPlana = generarApiKeyFranquicia();
+  const apiKeyHash = hashApiKey(apiKeyPlana);
+  const apiKeyPrefix = apiKeyPlana.slice(0, 16);
+  const scopesArray = normalizarScopes(scopes);
+
+  const { rows } = await clientOrPool.query(
+    `INSERT INTO public.franquicia_api_keys (
+       franquicia_id, key_prefix, key_hash, scopes, activa
+     )
+     VALUES ($1::uuid, $2, $3, $4::text[], $5)
+     RETURNING id, franquicia_id, key_prefix, scopes, activa, last_used_at, created_at`,
+    [franquiciaId, apiKeyPrefix, apiKeyHash, scopesArray, activa]
+  );
+
+  return {
+    apiKeyPlana,
+    apiKeyPrefix,
+    keyRecord: rows[0]
+  };
 }
 
 function createFranquiciasRouter(pool) {
@@ -103,7 +125,16 @@ function createFranquiciasRouter(pool) {
              f.slug,
              f.codigo_referido,
              f.estatus,
-             f.api_key_prefix,
+             COALESCE(
+               (
+                 SELECT k.key_prefix
+                 FROM public.franquicia_api_keys k
+                 WHERE k.franquicia_id = f.id AND k.activa = TRUE
+                 ORDER BY k.created_at DESC
+                 LIMIT 1
+               ),
+               f.api_key_prefix
+             ) AS api_key_prefix,
              f.scopes,
              f.metadata,
              f.created_at,
@@ -134,14 +165,31 @@ function createFranquiciasRouter(pool) {
            f.slug,
            f.codigo_referido,
            f.estatus,
-           f.api_key_prefix,
+           COALESCE(
+             (
+               SELECT k.key_prefix
+               FROM public.franquicia_api_keys k
+               WHERE k.franquicia_id = f.id AND k.activa = TRUE
+               ORDER BY k.created_at DESC
+               LIMIT 1
+             ),
+             f.api_key_prefix
+           ) AS api_key_prefix,
            f.scopes,
            f.metadata,
            f.created_at,
            f.updated_at,
            COALESCE(v.inscripciones_activas, 0)::int AS inscripciones_activas,
            COALESCE(v.inscripciones_baja, 0)::int AS inscripciones_baja,
-           COALESCE(v.monto_neto_total, 0)::numeric(12,2) AS monto_neto_total
+           COALESCE(v.monto_neto_total, 0)::numeric(12,2) AS monto_neto_total,
+           COALESCE(
+             (
+               SELECT COUNT(*)::int
+               FROM public.franquicia_api_keys k
+               WHERE k.franquicia_id = f.id AND k.activa = TRUE
+             ),
+             0
+           ) AS api_keys_activas
          FROM public.franquicias f
          LEFT JOIN public.vw_inscripciones_por_franquicia v
            ON v.franquicia_id = f.id
@@ -154,7 +202,35 @@ function createFranquiciasRouter(pool) {
     }
   });
 
-  // Crear franquicia y emitir API Key inicial (solo matriz/admin)
+  // Resumen aislado de la franquicia activa o de todas si es matriz
+  router.get('/resumen', async (req, res) => {
+    try {
+      if (req.tenantAuthMode === 'api_key' && req.tenant?.franquicia_id) {
+        const { rows } = await pool.query(
+          `SELECT *
+           FROM public.vw_inscripciones_por_franquicia
+           WHERE franquicia_id = $1::uuid`,
+          [req.tenant.franquicia_id]
+        );
+        return res.json({ ok: true, data: rows[0] || null });
+      }
+
+      if (!esAdminMatriz(req)) {
+        return res.status(403).json({ ok: false, error: 'Acceso no autorizado' });
+      }
+
+      const { rows } = await pool.query(
+        `SELECT *
+         FROM public.vw_inscripciones_por_franquicia
+         ORDER BY monto_neto_total DESC, franquicia_nombre ASC`
+      );
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Crear franquicia y emitir API Key inicial en public.franquicia_api_keys (solo matriz/admin)
   router.post('/', requireTenantScope('admin:franquicias'), async (req, res) => {
     if (!esAdminMatriz(req)) {
       return res.status(403).json({ ok: false, error: 'Solo matriz puede crear franquicias' });
@@ -176,39 +252,42 @@ function createFranquiciasRouter(pool) {
     const scopes = normalizarScopes(body.scopes);
     const metadata = body.metadata && typeof body.metadata === 'object' ? body.metadata : {};
 
-    const apiKeyPlana = generarApiKeyFranquicia();
-    const apiKeyHash = hashApiKey(apiKeyPlana);
-    const apiKeyPrefix = apiKeyPlana.slice(0, 16);
-
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
+      await client.query('BEGIN');
+
+      const { rows } = await client.query(
         `INSERT INTO public.franquicias (
-           nombre, slug, codigo_referido, estatus,
-           api_key_hash, api_key_prefix, scopes, metadata
+           nombre, slug, codigo_referido, estatus, scopes, metadata
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb)
          RETURNING
            id AS franquicia_id, nombre, slug, codigo_referido,
-           estatus, api_key_prefix, scopes, metadata, created_at, updated_at`,
-        [
-          nombre,
-          slug,
-          codigoReferido,
-          estatus,
-          apiKeyHash,
-          apiKeyPrefix,
-          JSON.stringify(scopes),
-          JSON.stringify(metadata)
-        ]
+           estatus, scopes, metadata, created_at, updated_at`,
+        [nombre, slug, codigoReferido, estatus, JSON.stringify(scopes), JSON.stringify(metadata)]
       );
+
+      const franquicia = rows[0];
+      const { apiKeyPlana, apiKeyPrefix, keyRecord } = await insertarApiKeyEnTabla(client, {
+        franquiciaId: franquicia.franquicia_id,
+        scopes,
+        activa: true
+      });
+
+      await client.query('COMMIT');
 
       return res.status(201).json({
         ok: true,
-        data: rows[0],
+        data: {
+          ...franquicia,
+          api_key_prefix: apiKeyPrefix
+        },
         api_key: apiKeyPlana,
+        key: keyRecord,
         nota: 'Guarda esta API Key ahora; solo se muestra una vez.'
       });
     } catch (err) {
+      await client.query('ROLLBACK');
       if (err.code === '23505') {
         return res.status(409).json({
           ok: false,
@@ -216,10 +295,133 @@ function createFranquiciasRouter(pool) {
         });
       }
       return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
     }
   });
 
-  // Rotar API Key de franquicia (solo matriz/admin)
+  // Listar API Keys de una franquicia (solo matriz/admin; nunca devuelve hash ni secreto)
+  router.get('/:franquiciaId/api-keys', requireTenantScope('admin:franquicias'), async (req, res) => {
+    if (!esAdminMatriz(req)) {
+      return res.status(403).json({ ok: false, error: 'Solo matriz puede consultar API Keys' });
+    }
+
+    const { franquiciaId } = req.params;
+    if (!esUuid(franquiciaId)) {
+      return res.status(400).json({ ok: false, error: 'franquiciaId inválido' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `SELECT id, franquicia_id, key_prefix, scopes, activa, last_used_at, created_at
+         FROM public.franquicia_api_keys
+         WHERE franquicia_id = $1::uuid
+         ORDER BY created_at DESC`,
+        [franquiciaId.trim()]
+      );
+
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Emitir una API Key adicional sin revocar anteriores (solo matriz/admin)
+  router.post('/:franquiciaId/api-keys', requireTenantScope('admin:franquicias'), async (req, res) => {
+    if (!esAdminMatriz(req)) {
+      return res.status(403).json({ ok: false, error: 'Solo matriz puede emitir API Keys' });
+    }
+
+    const { franquiciaId } = req.params;
+    if (!esUuid(franquiciaId)) {
+      return res.status(400).json({ ok: false, error: 'franquiciaId inválido' });
+    }
+
+    const body = req.body || {};
+    const revocarAnteriores = Boolean(body.revocar_anteriores);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const franqRes = await client.query(
+        `SELECT id, nombre, slug, codigo_referido, estatus, scopes
+         FROM public.franquicias
+         WHERE id = $1::uuid
+         LIMIT 1`,
+        [franquiciaId.trim()]
+      );
+
+      if (!franqRes.rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ ok: false, error: 'Franquicia no encontrada' });
+      }
+
+      const franq = franqRes.rows[0];
+      const scopes = normalizarScopes(body.scopes ?? franq.scopes);
+
+      if (revocarAnteriores) {
+        await client.query(
+          `UPDATE public.franquicia_api_keys
+           SET activa = FALSE
+           WHERE franquicia_id = $1::uuid AND activa = TRUE`,
+          [franq.id]
+        );
+      }
+
+      const { apiKeyPlana, keyRecord } = await insertarApiKeyEnTabla(client, {
+        franquiciaId: franq.id,
+        scopes,
+        activa: true
+      });
+
+      await client.query('COMMIT');
+
+      return res.status(201).json({
+        ok: true,
+        data: keyRecord,
+        api_key: apiKeyPlana,
+        nota: 'Guarda esta API Key ahora; solo se muestra una vez.'
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
+    }
+  });
+
+  // Revocar una API Key específica de una franquicia (solo matriz/admin)
+  router.patch('/:franquiciaId/api-keys/:keyId/revocar', requireTenantScope('admin:franquicias'), async (req, res) => {
+    if (!esAdminMatriz(req)) {
+      return res.status(403).json({ ok: false, error: 'Solo matriz puede revocar API Keys' });
+    }
+
+    const { franquiciaId, keyId } = req.params;
+    if (!esUuid(franquiciaId) || !esUuid(keyId)) {
+      return res.status(400).json({ ok: false, error: 'franquiciaId o keyId inválido' });
+    }
+
+    try {
+      const { rows } = await pool.query(
+        `UPDATE public.franquicia_api_keys
+         SET activa = FALSE
+         WHERE id = $1::uuid AND franquicia_id = $2::uuid
+         RETURNING id, franquicia_id, key_prefix, scopes, activa, last_used_at, created_at`,
+        [keyId.trim(), franquiciaId.trim()]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({ ok: false, error: 'API Key no encontrada para esta franquicia' });
+      }
+
+      return res.json({ ok: true, data: rows[0] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Rotar API Key de franquicia en public.franquicia_api_keys (solo matriz/admin)
   router.post('/:franquiciaId/rotar-key', requireTenantScope('admin:franquicias'), async (req, res) => {
     if (!esAdminMatriz(req)) {
       return res.status(403).json({ ok: false, error: 'Solo matriz puede rotar API Keys' });
@@ -230,35 +432,75 @@ function createFranquiciasRouter(pool) {
       return res.status(400).json({ ok: false, error: 'franquiciaId inválido' });
     }
 
-    const apiKeyPlana = generarApiKeyFranquicia();
-    const apiKeyHash = hashApiKey(apiKeyPlana);
-    const apiKeyPrefix = apiKeyPlana.slice(0, 16);
+    const body = req.body || {};
+    const revocarAnteriores = body.revocar_anteriores !== false;
 
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
-        `UPDATE public.franquicias
-         SET api_key_hash = $1,
-             api_key_prefix = $2,
-             updated_at = NOW()
-         WHERE id = $3::uuid
-         RETURNING
-           id AS franquicia_id, nombre, slug, codigo_referido,
-           estatus, api_key_prefix, scopes, updated_at`,
-        [apiKeyHash, apiKeyPrefix, franquiciaId.trim()]
+      await client.query('BEGIN');
+
+      const franqRes = await client.query(
+        `SELECT id, nombre, slug, codigo_referido, estatus, scopes, updated_at
+         FROM public.franquicias
+         WHERE id = $1::uuid
+         LIMIT 1`,
+        [franquiciaId.trim()]
       );
 
-      if (!rows.length) {
+      if (!franqRes.rows.length) {
+        await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Franquicia no encontrada' });
       }
 
+      const franq = franqRes.rows[0];
+      const scopes = normalizarScopes(body.scopes ?? franq.scopes);
+
+      if (revocarAnteriores) {
+        await client.query(
+          `UPDATE public.franquicia_api_keys
+           SET activa = FALSE
+           WHERE franquicia_id = $1::uuid AND activa = TRUE`,
+          [franq.id]
+        );
+      }
+
+      const { apiKeyPlana, apiKeyPrefix, keyRecord } = await insertarApiKeyEnTabla(client, {
+        franquiciaId: franq.id,
+        scopes,
+        activa: true
+      });
+
+      await client.query(
+        `UPDATE public.franquicias
+         SET updated_at = NOW()
+         WHERE id = $1::uuid`,
+        [franq.id]
+      );
+
+      await client.query('COMMIT');
+
       return res.json({
         ok: true,
-        data: rows[0],
+        data: {
+          franquicia_id: franq.id,
+          nombre: franq.nombre,
+          slug: franq.slug,
+          codigo_referido: franq.codigo_referido,
+          estatus: franq.estatus,
+          api_key_prefix: apiKeyPrefix,
+          scopes,
+          key: keyRecord
+        },
         api_key: apiKeyPlana,
-        nota: 'API Key rotada; la clave anterior quedó invalidada.'
+        nota: revocarAnteriores
+          ? 'API Key rotada; las claves anteriores quedaron desactivadas.'
+          : 'Nueva API Key emitida; las claves anteriores siguen activas.'
       });
     } catch (err) {
+      await client.query('ROLLBACK');
       return res.status(500).json({ ok: false, error: err.message });
+    } finally {
+      client.release();
     }
   });
 
@@ -292,7 +534,7 @@ function createFranquiciasRouter(pool) {
          WHERE id = $5::uuid
          RETURNING
            id AS franquicia_id, nombre, slug, codigo_referido,
-           estatus, api_key_prefix, scopes, metadata, updated_at`,
+           estatus, scopes, metadata, created_at, updated_at`,
         [
           body.nombre !== undefined ? limpiarTexto(body.nombre, 160) : null,
           body.estatus || null,
@@ -309,34 +551,6 @@ function createFranquiciasRouter(pool) {
       }
 
       return res.json({ ok: true, data: rows[0] });
-    } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
-    }
-  });
-
-  // Resumen aislado de la franquicia activa o de todas si es matriz
-  router.get('/resumen', async (req, res) => {
-    try {
-      if (req.tenantAuthMode === 'api_key' && req.tenant?.franquicia_id) {
-        const { rows } = await pool.query(
-          `SELECT *
-           FROM public.vw_inscripciones_por_franquicia
-           WHERE franquicia_id = $1::uuid`,
-          [req.tenant.franquicia_id]
-        );
-        return res.json({ ok: true, data: rows[0] || null });
-      }
-
-      if (!esAdminMatriz(req)) {
-        return res.status(403).json({ ok: false, error: 'Acceso no autorizado' });
-      }
-
-      const { rows } = await pool.query(
-        `SELECT *
-         FROM public.vw_inscripciones_por_franquicia
-         ORDER BY monto_neto_total DESC, franquicia_nombre ASC`
-      );
-      return res.json({ ok: true, data: rows });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
