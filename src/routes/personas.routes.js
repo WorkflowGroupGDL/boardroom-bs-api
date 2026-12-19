@@ -13,6 +13,12 @@ function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
 }
 
+function parseEnteroPositivo(val) {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 function limpiarTexto(val, maxLen = 255) {
   if (val === undefined || val === null) return null;
   const s = String(val).trim();
@@ -207,7 +213,6 @@ async function enviarAHubSpot({
     };
   }
 
-  // Contacto ya existe: buscar, actualizar y preservar password_hash salvo overwritePassword
   if (createRes.status === 409) {
     const searchRes = await hsRequest(
       'https://api.hubapi.com/crm/v3/objects/contacts/search',
@@ -273,7 +278,6 @@ async function enviarAHubSpot({
     };
   }
 
-  // Fallback si alguna propiedad personalizada no existe o tiene tipo distinto en HubSpot
   if (createRes.status === 400) {
     console.error('HubSpot POST 400 con propiedades extendidas, reintentando con password_hash:', createRes.data);
 
@@ -338,41 +342,6 @@ function createPersonasRouter(pool) {
   const alianzaService = createAlianzaCodigosService(pool);
   const { resolverFranquiciaDesdeRequest } = createResolverFranquiciaService();
 
-
-  // async function resolverFranquiciaId(client, req, codigoRaw, slugRaw = null) {
-  //   if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
-  //     return req.tenant.franquicia_id;
-  //   }
-
-  //   const cleanCodigo = limpiarTexto(codigoRaw, 120);
-  //   if (cleanCodigo) {
-  //     const { rows } = await client.query(
-  //       `SELECT id
-  //        FROM public.franquicias
-  //        WHERE estatus = 'activa'
-  //          AND UPPER(codigo_referido) = UPPER($1)
-  //        LIMIT 1`,
-  //       [cleanCodigo]
-  //     );
-  //     if (rows[0]?.id) return rows[0].id;
-  //   }
-
-  //   const cleanSlug = limpiarTexto(slugRaw, 120);
-  //   if (cleanSlug) {
-  //     const { rows } = await client.query(
-  //       `SELECT id
-  //        FROM public.franquicias
-  //        WHERE estatus = 'activa'
-  //          AND LOWER(slug) = LOWER($1)
-  //        LIMIT 1`,
-  //       [cleanSlug]
-  //     );
-  //     if (rows[0]?.id) return rows[0].id;
-  //   }
-
-  //   return null;
-  // }
-
   async function registrarBitacora(client, { accion, entidad, registroId, usuarioActor, detalle }) {
     try {
       await client.query(
@@ -414,7 +383,6 @@ function createPersonasRouter(pool) {
       return {
         aliado_id: ali.aliado_id,
         nombre_aliado: ali.nombre_aliado,
-        // Respeta el código enviado; solo usa el de BD si no vino código
         codigo_canonico: clean || ali.codigo_referido || norm,
         codigo_capturado: clean
       };
@@ -492,7 +460,6 @@ function createPersonasRouter(pool) {
 
     const cleanCodigoAlianza = limpiarTexto(codigoAlianza, 80);
     const ali = await resolverAliadoPorCodigo(client, cleanCodigo);
-    // Evita violar NOT NULL en atribuciones_referido.aliado_id si el código no corresponde a un aliado registrado
     if (!ali || !ali.aliado_id) {
       return null;
     }
@@ -556,14 +523,36 @@ function createPersonasRouter(pool) {
     return rows[0];
   }
 
+  async function inicializarExpedienteSeguro(client, inscripcionId) {
+    if (!esUuid(inscripcionId)) return;
+    try {
+      await client.query(
+        `INSERT INTO public.expediente_documental_sep (inscripcion_id, codigo, nombre_documento, estatus)
+         SELECT $1::uuid, doc.codigo, doc.nombre_documento, 'pendiente'
+         FROM (
+           VALUES
+             ('ACTA_NAC', 'Acta de Nacimiento'),
+             ('CURP', 'CURP'),
+             ('CERT_EST', 'Certificado de Estudios / Título'),
+             ('IDENT', 'Identificación Oficial')
+         ) AS doc(codigo, nombre_documento)
+         ON CONFLICT DO NOTHING`,
+        [String(inscripcionId).trim()]
+      );
+    } catch (_err) {
+      // No bloquear si la tabla/restricciones difieren en algún entorno
+    }
+  }
+
   async function ejecutarMatriculaPersona(personaIdRaw, body = {}, res) {
     const personaId = String(personaIdRaw || '').trim();
     if (!esUuid(personaId)) {
       return res.status(400).json({ ok: false, error: 'persona_id inválido' });
     }
 
-    const planId = esUuid(body.plan_id) ? String(body.plan_id).trim() : null;
-    const cicloId = esUuid(body.ciclo_id) ? String(body.ciclo_id).trim() : null;
+    const planId = parseEnteroPositivo(body.plan_id);
+    const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
+    const inicializarExpediente = normalizarBooleano(body.inicializar_expediente, false);
 
     const client = await pool.connect();
     try {
@@ -576,6 +565,28 @@ function createPersonasRouter(pool) {
       if (!pRes.rows.length) {
         await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
+      }
+
+      if (planId) {
+        const planCheck = await client.query(
+          `SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1::int`,
+          [planId]
+        );
+        if (!planCheck.rowCount) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ ok: false, error: `El plan_id ${planId} no existe.` });
+        }
+      }
+
+      if (cicloId) {
+        const cicloCheck = await client.query(
+          `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
+          [cicloId]
+        );
+        if (!cicloCheck.rowCount) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloId} no existe.` });
+        }
       }
 
       let alumno;
@@ -617,16 +628,19 @@ function createPersonasRouter(pool) {
 
       let inscripcion = null;
       if (planId) {
-        const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
+        const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
+        const estatusInsc = limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
         const insP = await client.query(
           `INSERT INTO public.inscripciones_programa (
              alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
            )
-           VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'activo', CURRENT_DATE, $5)
+           VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6)
            ON CONFLICT (alumno_id, plan_id)
            DO UPDATE SET
              ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
-             estatus = 'activo',
+             generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
+             estatus = EXCLUDED.estatus,
+             utm_source = COALESCE(EXCLUDED.utm_source, public.inscripciones_programa.utm_source),
              updated_at = NOW()
            RETURNING *`,
           [
@@ -634,10 +648,15 @@ function createPersonasRouter(pool) {
             planId,
             cicloId,
             generacion,
+            estatusInsc,
             limpiarTexto(body.utm_source || body.codigo_referido, 120)
           ]
         );
         inscripcion = insP.rows[0];
+
+        if (inicializarExpediente && inscripcion?.inscripcion_id) {
+          await inicializarExpedienteSeguro(client, inscripcion.inscripcion_id);
+        }
       }
 
       await registrarBitacora(client, {
@@ -645,7 +664,7 @@ function createPersonasRouter(pool) {
         entidad: 'alumnos',
         registroId: alumno.alumno_id,
         usuarioActor: body.usuario_actor,
-        detalle: { persona_id: personaId, plan_id: planId, inscripcion_id: inscripcion?.inscripcion_id || null }
+        detalle: { persona_id: personaId, plan_id: planId, ciclo_id: cicloId, inscripcion_id: inscripcion?.inscripcion_id || null }
       });
 
       await client.query('COMMIT');
@@ -887,6 +906,18 @@ function createPersonasRouter(pool) {
       });
     }
 
+    const tipoPersonaCheck = normalizarTipoPersona(body.tipo_persona);
+    if (!tipoPersonaCheck.ok) {
+      return res.status(400).json({ ok: false, error: tipoPersonaCheck.error });
+    }
+    const tipoPersonaLimpio = tipoPersonaCheck.value || 'persona_fisica';
+
+    const rfcCheck = validarRFC(body.rfc, tipoPersonaCheck.value);
+    if (!rfcCheck.ok) {
+      return res.status(400).json({ ok: false, error: rfcCheck.error });
+    }
+    const rfcLimpio = rfcCheck.value;
+
     const rolSolicitado = String(body.rol_principal || body.rol || 'prospecto').trim().toLowerCase();
     const crearAlumno = normalizarBooleano(body.crear_alumno, rolSolicitado === 'alumno');
     const crearDocente = normalizarBooleano(body.crear_docente, rolSolicitado === 'docente');
@@ -917,7 +948,7 @@ function createPersonasRouter(pool) {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
-      
+
       if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
         franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
       }
@@ -941,8 +972,8 @@ function createPersonasRouter(pool) {
           emailPersonal,
           limpiarTexto(body.telefono_movil || body.telefono, 40),
           limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-          limpiarTexto(body.rfc, 20)?.toUpperCase() || null,
-          limpiarTexto(body.tipo_persona, 30) || 'persona_fisica',
+          rfcLimpio,
+          tipoPersonaLimpio,
           limpiarTexto(body.pais_residencia, 80) || 'México',
           limpiarTexto(body.estado_residencia, 100),
           limpiarTexto(body.ciudad_residencia, 100),
@@ -1097,12 +1128,6 @@ function createPersonasRouter(pool) {
     }
   });
 
-  const parseEnteroPositivo = (val) => {
-    if (val === null || val === undefined || val === '') return null;
-    const n = Number(val);
-    return Number.isInteger(n) && n > 0 ? n : null;
-  };
-
   router.post('/inscripciones', async (req, res) => {
     const body = req.body || {};
     const nombre = limpiarTexto(body.nombre, 120);
@@ -1116,6 +1141,18 @@ function createPersonasRouter(pool) {
         error: 'nombre, apellido_paterno y plan_id válido son obligatorios'
       });
     }
+
+    const tipoPersonaCheck = normalizarTipoPersona(body.tipo_persona);
+    if (!tipoPersonaCheck.ok) {
+      return res.status(400).json({ ok: false, error: tipoPersonaCheck.error });
+    }
+    const tipoPersonaLimpio = tipoPersonaCheck.value;
+
+    const rfcCheck = validarRFC(body.rfc, tipoPersonaLimpio);
+    if (!rfcCheck.ok) {
+      return res.status(400).json({ ok: false, error: rfcCheck.error });
+    }
+    const rfcLimpio = rfcCheck.value;
 
     const emailPersonal = limpiarTexto(body.email_personal || body.email, 180)?.toLowerCase() || null;
     const utmSourceLimpio = limpiarTexto(body.utm_source, 120);
@@ -1133,7 +1170,7 @@ function createPersonasRouter(pool) {
       const planRes = await client.query(
         `SELECT plan_id, clave_plan, nombre_plan
          FROM public.planes_estudio
-         WHERE plan_id = $1`,
+         WHERE plan_id = $1::int`,
         [planId]
       );
 
@@ -1145,13 +1182,25 @@ function createPersonasRouter(pool) {
 
       const plan = planRes.rows[0];
 
+      if (cicloId) {
+        const cicloCheck = await client.query(
+          `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
+          [cicloId]
+        );
+        if (!cicloCheck.rowCount) {
+          await client.query('ROLLBACK');
+          enTransaccion = false;
+          return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloId} no existe.` });
+        }
+      }
+
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
       let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
-      
+
       if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
         franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
       }
@@ -1198,8 +1247,8 @@ function createPersonasRouter(pool) {
             limpiarTexto(body.apellido_materno, 120),
             limpiarTexto(body.telefono_movil || body.telefono, 40),
             limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-            limpiarTexto(body.rfc, 20)?.toUpperCase() || null,
-            limpiarTexto(body.tipo_persona, 30),
+            rfcLimpio,
+            tipoPersonaLimpio,
             limpiarTexto(body.pais_residencia, 80) || 'México',
             limpiarTexto(body.estado_residencia, 100),
             limpiarTexto(body.ciudad_residencia, 100),
@@ -1231,8 +1280,8 @@ function createPersonasRouter(pool) {
             emailPersonal,
             limpiarTexto(body.telefono_movil || body.telefono, 40),
             limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-            limpiarTexto(body.rfc, 20)?.toUpperCase() || null,
-            limpiarTexto(body.tipo_persona, 30) || 'persona_fisica',
+            rfcLimpio,
+            tipoPersonaLimpio || 'persona_fisica',
             limpiarTexto(body.pais_residencia, 80) || 'México',
             limpiarTexto(body.estado_residencia, 100),
             limpiarTexto(body.ciudad_residencia, 100),
@@ -1297,7 +1346,7 @@ function createPersonasRouter(pool) {
         alumno = insAlumno.rows[0];
       }
 
-      const generacion = limpiarTexto(body.generacion, 60) || `${new Date().getFullYear()}-1`;
+      const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
       const estatusInscripcion =
         limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
 
@@ -1305,7 +1354,7 @@ function createPersonasRouter(pool) {
         `INSERT INTO public.inscripciones_programa (
            alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
          )
-         VALUES ($1::uuid, $2, $3, $4, $5, CURRENT_DATE, $6)
+         VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6)
          ON CONFLICT (alumno_id, plan_id)
          DO UPDATE SET
            ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
@@ -1365,6 +1414,7 @@ function createPersonasRouter(pool) {
         alianzaCodigoRow = await upsertAlianzaCodigo(client, {
           codigo: codigoUnicoAlianza,
           estado: 'canjeado',
+          escalonAplicado: body.escalon_aplicado != null && body.escalon_aplicado !== '' ? Number(body.escalon_aplicado) : null,
           grupoTamano: body.numero_personas_grupo || 1,
           programaCodigo: plan.clave_plan,
           cohorteCodigo: generacion,
@@ -1415,8 +1465,63 @@ function createPersonasRouter(pool) {
         }
       }
 
+      let hubspotSync = null;
+      if (emailPersonal && normalizarBooleano(body.sincronizar_hubspot, true)) {
+        const apellidoCompleto = [apellidoPaterno, limpiarTexto(body.apellido_materno, 120)].filter(Boolean).join(' ');
+        try {
+          const hsResult = await enviarAHubSpot({
+            email: emailPersonal,
+            nombre,
+            apellido: apellidoCompleto,
+            telefono: limpiarTexto(body.telefono_movil || body.telefono, 40) || '',
+            matricula: alumno.matricula,
+            planId,
+            generacion,
+            inscripcionId: inscripcion.inscripcion_id,
+            utmSource: utmSourceParaDb,
+            codigoReferido: codigoReferidoParaDb,
+            rfc: rfcLimpio,
+            tipoPersona: tipoPersonaLimpio,
+            curp: limpiarTexto(body.curp, 25)?.toUpperCase() || null
+          });
+
+          if (hsResult.contactId) {
+            await pool.query(
+              `UPDATE public.personas
+               SET hubspot_contact_id = $1,
+                   hubspot_last_synced_at = NOW(),
+                   updated_at = NOW()
+               WHERE persona_id = $2::uuid`,
+              [String(hsResult.contactId), persona.persona_id]
+            );
+          }
+
+          await pool.query(
+            `INSERT INTO public.hubspot_sync_logs (
+               entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync
+             )
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+            [
+              'inscripciones_programa',
+              String(inscripcion.inscripcion_id),
+              String(hsResult.contactId || 'sin_id'),
+              'db_a_hubspot',
+              'inscripcion_directa',
+              JSON.stringify({ ...hsResult, codigo_alianza: codigoUnicoAlianza || null }),
+              'exitoso'
+            ]
+          );
+
+          hubspotSync = { ok: true, contact_id: hsResult.contactId || null };
+        } catch (hsError) {
+          console.warn('HubSpot pendiente en POST /inscripciones:', hsError.message);
+          hubspotSync = { ok: false, error: hsError.message };
+        }
+      }
+
       return res.status(201).json({
         ok: true,
+        ...(hubspotSync && !hubspotSync.ok ? { warning: 'Guardado en PostgreSQL; pendiente sincronizar con HubSpot', hubspot_error: hubspotSync.error } : {}),
         data: {
           persona_id: persona.persona_id,
           alumno_id: alumno.alumno_id,
@@ -1430,7 +1535,8 @@ function createPersonasRouter(pool) {
           atribucion_id: atribucion?.atribucion_id || null,
           atribucion,
           codigo_alianza: codigoUnicoAlianza || null,
-          alianza_codigo: alianzaCodigoRow
+          alianza_codigo: alianzaCodigoRow,
+          hubspot_contact_id: hubspotSync?.contact_id || persona.hubspot_contact_id || null
         },
         alianza_evento_encolado: alianzaEventoEncolado
       });
@@ -1509,20 +1615,12 @@ function createPersonasRouter(pool) {
 
     const codigoReferidoLimpio = limpiarTexto(codigo_referido, 80);
     const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
-
-    // Código único exclusivo para alianza_codigos (nunca cae desde utm_source; soporta respaldo en body.metadata)
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
 
-    const planIdNum = Number(plan_id);
-    const cicloIdNum = Number(ciclo_ingreso_id);
+    const planIdNum = parseEnteroPositivo(plan_id);
+    const cicloIdNum = parseEnteroPositivo(ciclo_ingreso_id);
 
-    if (
-      !email ||
-      !Number.isInteger(planIdNum) ||
-      planIdNum <= 0 ||
-      !Number.isInteger(cicloIdNum) ||
-      cicloIdNum <= 0
-    ) {
+    if (!email || !planIdNum || !cicloIdNum) {
       return res.status(400).json({
         ok: false,
         error: 'Faltan email, plan_id o ciclo_ingreso_id válido'
@@ -1591,11 +1689,10 @@ function createPersonasRouter(pool) {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
-      
+
       if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
         franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
       }
-      
 
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
@@ -1701,7 +1798,7 @@ function createPersonasRouter(pool) {
           ]
         );
       } else {
-        matricula = `BBS-${Date.now().toString().slice(-6)}`;
+        matricula = generarMatricula('BBS');
         const alumnoNuevo = await client.query(
           `INSERT INTO public.alumnos (
              persona_id, matricula, grado_academico_previo,
@@ -2028,6 +2125,20 @@ function createPersonasRouter(pool) {
     }
 
     const body = req.body || {};
+    const tipoPersonaCheck = body.tipo_persona !== undefined
+      ? normalizarTipoPersona(body.tipo_persona)
+      : { ok: true, value: null };
+    if (!tipoPersonaCheck.ok) {
+      return res.status(400).json({ ok: false, error: tipoPersonaCheck.error });
+    }
+
+    const rfcCheck = body.rfc !== undefined
+      ? validarRFC(body.rfc, tipoPersonaCheck.value)
+      : { ok: true, value: null };
+    if (!rfcCheck.ok) {
+      return res.status(400).json({ ok: false, error: rfcCheck.error });
+    }
+
     const client = await pool.connect();
 
     try {
@@ -2069,8 +2180,8 @@ function createPersonasRouter(pool) {
           body.email_personal !== undefined ? limpiarTexto(body.email_personal, 180)?.toLowerCase() || null : null,
           body.telefono_movil !== undefined ? limpiarTexto(body.telefono_movil, 40) : null,
           body.curp !== undefined ? limpiarTexto(body.curp, 25)?.toUpperCase() || null : null,
-          body.rfc !== undefined ? limpiarTexto(body.rfc, 20)?.toUpperCase() || null : null,
-          body.tipo_persona !== undefined ? limpiarTexto(body.tipo_persona, 30) : null,
+          body.rfc !== undefined ? rfcCheck.value : null,
+          body.tipo_persona !== undefined ? tipoPersonaCheck.value : null,
           body.pais_residencia !== undefined ? limpiarTexto(body.pais_residencia, 80) : null,
           body.estado_residencia !== undefined ? limpiarTexto(body.estado_residencia, 100) : null,
           body.ciudad_residencia !== undefined ? limpiarTexto(body.ciudad_residencia, 100) : null,
