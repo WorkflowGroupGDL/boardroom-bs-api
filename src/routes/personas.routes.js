@@ -913,10 +913,14 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
+      
+      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+      }
 
       const personaRes = await client.query(
         `INSERT INTO public.personas (
@@ -1143,10 +1147,14 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
+      
+      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+      }
 
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
@@ -1579,10 +1587,14 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
         codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
         slugRaw: slugFranquicia
       });
+      
+      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+      }
       
 
       const personaBuscada = await client.query(
