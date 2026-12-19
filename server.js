@@ -93,24 +93,6 @@ app.get('/api/wakeup', async (_req, res) => {
   }
 });
 
-// =======================================================
-// TENANT MIDDLEWARE
-// =======================================================
-// 1. Middleware global de tenant (modo híbrido: API key si viene, público si no)
-const resolveTenant = createTenantMiddleware(pool);
-app.use('/api', resolveTenant);
-app.use('/api', createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
-
-// Rutas de franquicias (incluye GET /api/franquicias/publica/:slug)
-app.use('/api/franquicias', createFranquiciasRouter(pool));
-
-// 2. Rutas de negocio (ya reciben req.tenant y req.tenantAuthMode)
-publicCursosDiplomadosRouter.post('/inscripciones', publicAdmissionLimiter, (req, res, next) => {
-  req.url = '/inscripciones';
-  return cursosDiplomadosRoutes(req, res, next);
-});
-app.use('/api/cursos-diplomados', publicCursosDiplomadosRouter);
-app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
 
 
 // =======================================================
