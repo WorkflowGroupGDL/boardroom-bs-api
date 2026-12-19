@@ -797,14 +797,70 @@ function createPersonasRouter(pool) {
       condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
     }
     
-    const rolFiltro = String(rol || '').trim().toLowerCase();
-    if (rolFiltro === 'alumno') {
-      condiciones.push(`a.alumno_id IS NOT NULL`);
-    // } else if (rolFiltro === 'docente') {
-    //   condiciones.push(`d.docente_id IS NOT NULL`);
-    } else if (rolFiltro === 'prospecto') {
-      condiciones.push(`a.alumno_id IS NULL AND d.docente_id IS NULL`);
+    const rolesSolicitados = String(rol || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+    if (rolesSolicitados.length) {
+      const partesRol = [];
+
+      for (const r of rolesSolicitados) {
+        if (r === 'prospecto') {
+          partesRol.push(`(
+            (a.alumno_id IS NULL AND d.docente_id IS NULL)
+            OR COALESCE(NULLIF(LOWER(TRIM(p.rol_principal)), ''), 'prospecto') = 'prospecto'
+          )`);
+        } else if (r === 'alumno' || r === 'alumnos') {
+          partesRol.push(`(
+            a.alumno_id IS NOT NULL
+            OR LOWER(COALESCE(p.rol_principal, '')) LIKE '%alumno%'
+            OR EXISTS (
+              SELECT 1 FROM public.persona_roles pr
+              WHERE pr.persona_id = p.persona_id
+                AND pr.activo = TRUE
+                AND LOWER(pr.rol) LIKE '%alumno%'
+            )
+          )`);
+        } else if (r === 'alumno_' || r === 'alumno_*' || r === 'contains:alumno_') {
+          partesRol.push(`(
+            LOWER(COALESCE(p.rol_principal, '')) LIKE '%alumno\\_%' ESCAPE '\\'
+            OR EXISTS (
+              SELECT 1 FROM public.persona_roles pr
+              WHERE pr.persona_id = p.persona_id
+                AND pr.activo = TRUE
+                AND LOWER(pr.rol) LIKE '%alumno\\_%' ESCAPE '\\'
+            )
+          )`);
+        } else if (r === 'docente' || r === 'docentes') {
+          partesRol.push(`(
+            d.docente_id IS NOT NULL
+            OR LOWER(COALESCE(p.rol_principal, '')) LIKE '%docente%'
+            OR EXISTS (
+              SELECT 1 FROM public.persona_roles pr
+              WHERE pr.persona_id = p.persona_id
+                AND pr.activo = TRUE
+                AND LOWER(pr.rol) LIKE '%docente%'
+            )
+          )`);
+        } else {
+          valores.push(`%${r}%`);
+          const idx = valores.length;
+          partesRol.push(`(
+            LOWER(COALESCE(p.rol_principal, '')) LIKE $${idx}
+            OR EXISTS (
+              SELECT 1 FROM public.persona_roles pr
+              WHERE pr.persona_id = p.persona_id
+                AND pr.activo = TRUE
+                AND LOWER(pr.rol) LIKE $${idx}
+            )
+          )`);
+        }
+      }
+
+      condiciones.push(`(${partesRol.join(' OR ')})`);
     }
+
     
     const rolExpr = `
       COALESCE(
