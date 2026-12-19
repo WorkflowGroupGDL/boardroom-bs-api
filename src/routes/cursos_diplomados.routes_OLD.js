@@ -6,6 +6,8 @@ const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
+const { createResolverFranquiciaService } = require('../services/resolverFranquicia.service');
+
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -478,6 +480,7 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
   const alianzaService = createAlianzaCodigosService(pool);
+  const { resolverFranquiciaDesdeRequest } = createResolverFranquiciaService();
 
   async function buscarCodigoAlianzaPorInscripcionCd(clientOrPool, inscripcionCdId) {
     if (!inscripcionCdId) return null;
@@ -1128,6 +1131,12 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         await client.query('ROLLBACK');
         return res.status(400).json({ ok: false, error: 'El programa está inactivo y no admite inscripciones' });
       }
+
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: utmSourceCapturado || codigoAlianzaLimpio,
+        slugRaw: slugFranquicia
+      });
+      
 
       const cupoMax = normalizarNumero(curso.cupo_maximo, null);
       if (cupoMax !== null && cupoMax > 0) {

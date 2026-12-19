@@ -1,5 +1,7 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
+const { createResolverFranquiciaService } = require('../services/resolverFranquicia.service');
+
 const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
@@ -334,40 +336,42 @@ async function enviarAHubSpot({
 function createPersonasRouter(pool) {
   const router = express.Router();
   const alianzaService = createAlianzaCodigosService(pool);
+  const { resolverFranquiciaDesdeRequest } = createResolverFranquiciaService();
 
-  async function resolverFranquiciaId(client, req, codigoRaw, slugRaw = null) {
-    if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
-      return req.tenant.franquicia_id;
-    }
 
-    const cleanCodigo = limpiarTexto(codigoRaw, 120);
-    if (cleanCodigo) {
-      const { rows } = await client.query(
-        `SELECT id
-         FROM public.franquicias
-         WHERE estatus = 'activa'
-           AND UPPER(codigo_referido) = UPPER($1)
-         LIMIT 1`,
-        [cleanCodigo]
-      );
-      if (rows[0]?.id) return rows[0].id;
-    }
+  // async function resolverFranquiciaId(client, req, codigoRaw, slugRaw = null) {
+  //   if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+  //     return req.tenant.franquicia_id;
+  //   }
 
-    const cleanSlug = limpiarTexto(slugRaw, 120);
-    if (cleanSlug) {
-      const { rows } = await client.query(
-        `SELECT id
-         FROM public.franquicias
-         WHERE estatus = 'activa'
-           AND LOWER(slug) = LOWER($1)
-         LIMIT 1`,
-        [cleanSlug]
-      );
-      if (rows[0]?.id) return rows[0].id;
-    }
+  //   const cleanCodigo = limpiarTexto(codigoRaw, 120);
+  //   if (cleanCodigo) {
+  //     const { rows } = await client.query(
+  //       `SELECT id
+  //        FROM public.franquicias
+  //        WHERE estatus = 'activa'
+  //          AND UPPER(codigo_referido) = UPPER($1)
+  //        LIMIT 1`,
+  //       [cleanCodigo]
+  //     );
+  //     if (rows[0]?.id) return rows[0].id;
+  //   }
 
-    return null;
-  }
+  //   const cleanSlug = limpiarTexto(slugRaw, 120);
+  //   if (cleanSlug) {
+  //     const { rows } = await client.query(
+  //       `SELECT id
+  //        FROM public.franquicias
+  //        WHERE estatus = 'activa'
+  //          AND LOWER(slug) = LOWER($1)
+  //        LIMIT 1`,
+  //       [cleanSlug]
+  //     );
+  //     if (rows[0]?.id) return rows[0].id;
+  //   }
+
+  //   return null;
+  // }
 
   async function registrarBitacora(client, { accion, entidad, registroId, usuarioActor, detalle }) {
     try {
@@ -1141,12 +1145,10 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaId(
-        client,
-        req,
-        codigoReferidoParaDb || codigoUnicoAlianza,
-        slugFranquicia
-      );
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+        slugRaw: slugFranquicia
+      });
 
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
@@ -1579,12 +1581,11 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaId(
-        client,
-        req,
-        codigoReferidoParaDb || codigoUnicoAlianza,
-        slugFranquicia
-      );
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+        slugRaw: slugFranquicia
+      });
+      
 
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,

@@ -1,11 +1,13 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
 const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
 
 const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
 
 // --- HELPERS DE VALIDACIÓN FISCAL ---
 function normalizarTipoPersona(valor) {
@@ -59,6 +61,67 @@ function extraerCodigoAlianza({ codigo_alianza, codigo, utm_source }) {
   if (typeof utm_source === 'string' && /^TRB-/i.test(utm_source.trim())) {
     const norm = normalizarCodigoAlianza(utm_source.trim());
     return norm || null;
+  }
+
+  return null;
+}
+
+// --- RESOLUCIÓN FAIL-CLOSED DE FRANQUICIA (ref_token JWT -> codigo_referido -> slug) ---
+async function resolverFranquiciaDesdeRequest(clientOrPool, req, { codigoRaw, slugRaw } = {}) {
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    return req.tenant.franquicia_id;
+  }
+
+  const body = req?.body || {};
+  const rawToken = typeof body.ref_token === 'string' ? body.ref_token.trim().slice(0, 2000) : '';
+
+  if (rawToken) {
+    try {
+      const decoded = jwt.verify(rawToken, JWT_SECRET);
+      if (decoded && decoded.purpose === 'referral_attribution' && decoded.franquicia_id) {
+        const { rows } = await clientOrPool.query(
+          `SELECT id
+           FROM public.franquicias
+           WHERE id = $1
+             AND estatus = 'activa'
+           LIMIT 1`,
+          [decoded.franquicia_id]
+        );
+        if (rows[0]?.id) return rows[0].id;
+      }
+    } catch {
+      // Token expirado o inválido: no asignar franquicia por token
+    }
+  }
+
+  const cleanCodigo = typeof codigoRaw === 'string' && codigoRaw.trim()
+    ? codigoRaw.trim().slice(0, 120)
+    : null;
+  if (cleanCodigo) {
+    const { rows } = await clientOrPool.query(
+      `SELECT id
+       FROM public.franquicias
+       WHERE estatus = 'activa'
+         AND UPPER(codigo_referido) = UPPER($1)
+       LIMIT 1`,
+      [cleanCodigo]
+    );
+    if (rows[0]?.id) return rows[0].id;
+  }
+
+  const cleanSlug = typeof slugRaw === 'string' && slugRaw.trim()
+    ? slugRaw.trim().slice(0, 120)
+    : null;
+  if (cleanSlug) {
+    const { rows } = await clientOrPool.query(
+      `SELECT id
+       FROM public.franquicias
+       WHERE estatus = 'activa'
+         AND LOWER(slug) = LOWER($1)
+       LIMIT 1`,
+      [cleanSlug]
+    );
+    if (rows[0]?.id) return rows[0].id;
   }
 
   return null;
@@ -245,6 +308,8 @@ module.exports = (pool) => {
       puesto_actual,
       utm_source,
       codigo_referido,
+      franquicia_slug,
+      slug_franquicia,
       utm_medium,
       utm_campaign,
       codigo_alianza,
@@ -270,6 +335,10 @@ module.exports = (pool) => {
     });
 
     const utmSourceEfectivo = utmSourceLimpio || codigoAlianzaLimpio || null;
+    const slugFranquicia =
+      (typeof franquicia_slug === 'string' && franquicia_slug.trim()) ||
+      (typeof slug_franquicia === 'string' && slug_franquicia.trim()) ||
+      null;
 
     const planIdNum = Number(plan_id);
     const cicloIdNum = Number(ciclo_ingreso_id);
@@ -345,6 +414,11 @@ module.exports = (pool) => {
         (generacion && String(generacion).trim()) ||
         null;
 
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: codigo_referido || utmSourceLimpio,
+        slugRaw: slugFranquicia
+      });
+
       // 1. Persona
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
@@ -370,8 +444,9 @@ module.exports = (pool) => {
                utm_source = COALESCE(NULLIF($12, ''), utm_source),
                rol_principal = COALESCE(NULLIF($13, ''), rol_principal),
                notas = COALESCE(NULLIF($14, ''), notas),
+               franquicia_id = COALESCE(franquicia_id, $15::uuid),
                updated_at = NOW()
-           WHERE persona_id = $15::uuid`,
+           WHERE persona_id = $16::uuid`,
           [
             nombre ? String(nombre).trim() : '',
             apellido_paterno ? String(apellido_paterno).trim() : '',
@@ -387,6 +462,7 @@ module.exports = (pool) => {
             utmSourceEfectivo || '',
             rolPrincipalLimpio || '',
             notasLimpias || '',
+            franquiciaIdResuelto,
             personaId
           ]
         );
@@ -395,9 +471,9 @@ module.exports = (pool) => {
           `INSERT INTO public.personas (
              nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
              curp, pais_residencia, estado_residencia, ciudad_residencia, rfc, tipo_persona,
-             fuente_origen, utm_source, rol_principal, notas
+             fuente_origen, utm_source, rol_principal, notas, franquicia_id
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid)
            RETURNING persona_id`,
           [
             nombre ? String(nombre).trim() : '',
@@ -414,7 +490,8 @@ module.exports = (pool) => {
             fuenteOrigenLimpia,
             utmSourceEfectivo,
             rolPrincipalLimpio,
-            notasLimpias
+            notasLimpias,
+            franquiciaIdResuelto
           ]
         );
         personaId = personaNueva.rows[0].persona_id;
@@ -563,7 +640,8 @@ module.exports = (pool) => {
               plan_id: planIdNum,
               ciclo_ingreso_id: cicloIdNum,
               matricula,
-              codigo_alianza: codigoAlianzaLimpio || null
+              codigo_alianza: codigoAlianzaLimpio || null,
+              franquicia_id: franquiciaIdResuelto
             })
           ]
         );
@@ -691,6 +769,7 @@ module.exports = (pool) => {
               utm_source: utmSourceEfectivo,
               codigo_referido: utmSourceEfectivo,
               atribucion_id: atribucionRegistrada?.atribucion_id || null,
+              franquicia_id: franquiciaIdResuelto,
               password_hash_enviado: Boolean(passwordHash)
             }),
             'exitoso'
@@ -707,6 +786,7 @@ module.exports = (pool) => {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
+          franquicia_id: franquiciaIdResuelto,
           codigo_alianza: codigoAlianzaLimpio,
           alianza_eventos_encolados: alianzaEventosEncolados,
           utm_source: utmSourceEfectivo,
@@ -738,7 +818,8 @@ module.exports = (pool) => {
               generacion: cohorteValor,
               utm_source: utmSourceEfectivo,
               codigo_referido: utmSourceEfectivo,
-              atribucion_id: atribucionRegistrada?.atribucion_id || null
+              atribucion_id: atribucionRegistrada?.atribucion_id || null,
+              franquicia_id: franquiciaIdResuelto
             }),
             'error',
             hsError.message
@@ -757,6 +838,7 @@ module.exports = (pool) => {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
+          franquicia_id: franquiciaIdResuelto,
           codigo_alianza: codigoAlianzaLimpio,
           alianza_eventos_encolados: alianzaEventosEncolados,
           utm_source: utmSourceEfectivo,

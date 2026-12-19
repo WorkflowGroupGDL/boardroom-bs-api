@@ -1,0 +1,65 @@
+# Cableado multi-tenant (`server.js` / `app.js`) y pruebas `curl`
+
+## 1. Integración en tu entrypoint
+Importa y monta `createTenantAuthMiddleware(pool)` **antes** de tus routers de negocio:
+
+```js
+const { createTenantAuthMiddleware } = require('./src/middleware/tenantAuth');
+const createFranquiciasRouter = require('./src/routes/franquicias.routes');
+const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
+
+app.use(createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
+app.use('/api/franquicias', createFranquiciasRouter(pool));
+app.use('/api/cursos-diplomados', createCursosDiplomadosRouter(pool));
+```
+
+Variables de entorno recomendadas:
+- `ADMIN_API_TOKEN`: token de administración para operaciones de matriz.
+
+## 2. Pruebas rápidas con `curl`
+
+### A. Landing pública por slug (sin credenciales)
+```bash
+curl -s "https://boardroom-bs-api.onrender.com/api/franquicias/publica/guadalajara"
+```
+
+### B. Crear franquicia y emitir API Key (solo matriz)
+```bash
+curl -s -X POST "https://boardroom-bs-api.onrender.com/api/franquicias" \
+  -H "Content-Type: application/json" \
+  -H "x-admin-token: $ADMIN_API_TOKEN" \
+  -d '{
+    "nombre": "Boardroom Guadalajara",
+    "slug": "guadalajara",
+    "codigo_referido": "BBS-GDL",
+    "scopes": ["read:inscripciones", "write:inscripciones"]
+  }'
+```
+
+### C. Listar inscripciones aisladas por franquicia (con API Key)
+```bash
+curl -s "https://boardroom-bs-api.onrender.com/api/cursos-diplomados/inscripciones" \
+  -H "x-api-key: bbs_fk_TU_CLAVE"
+```
+
+### D. Inscripción pública con atribución/franquicia
+```bash
+curl -s -X POST "https://boardroom-bs-api.onrender.com/api/cursos-diplomados/inscripciones" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "curso_id": "UUID_DEL_CURSO",
+    "nombre": "Ana",
+    "apellido_paterno": "López",
+    "email_personal": "ana.lopez@ejemplo.com",
+    "franquicia_slug": "guadalajara",
+    "utm_source": "BBS-GDL"
+  }'
+```
+
+
+https://boardroom-bs-api.onrender.com/r/bbs-gdl?to=cursos.hml
+Cómo probarlo al subirlo
+.../r/BBS-GDL?to=/admisiones.html → te manda a [https://boardroom-business.school/admisiones.html?ref_token=](https://boardroom-business.school/admisiones.html?ref_token=)...
+.../r/BBS-GDL?to=admisiones.html → mismo resultado.
+.../r/BBS-GDL?to=[https://boardroom-business.school/diplomados.html](https://boardroom-business.school/diplomados.html) → mismo resultado.
+.../r/BBS-GDL (sin ?to=) → te manda al inicio (/) en lugar de forzar /cursos-detalles.html.

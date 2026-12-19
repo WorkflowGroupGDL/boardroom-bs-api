@@ -6,6 +6,8 @@ const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
+const { createResolverFranquiciaService } = require('../services/resolverFranquicia.service');
+
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -344,39 +346,39 @@ function esTenantRestringido(req) {
   return !scopes.includes('*');
 }
 
-async function resolverFranquiciaId(clientOrPool, req, codigoRaw, slugRaw = null) {
-  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
-    return req.tenant.franquicia_id;
-  }
+// async function resolverFranquiciaId(clientOrPool, req, codigoRaw, slugRaw = null) {
+//   if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+//     return req.tenant.franquicia_id;
+//   }
 
-  const cleanCodigo = textoOpcional(codigoRaw);
-  if (cleanCodigo) {
-    const { rows } = await clientOrPool.query(
-      `SELECT id
-       FROM public.franquicias
-       WHERE estatus = 'activa'
-         AND UPPER(codigo_referido) = UPPER($1)
-       LIMIT 1`,
-      [cleanCodigo.slice(0, 120)]
-    );
-    if (rows[0]?.id) return rows[0].id;
-  }
+//   const cleanCodigo = textoOpcional(codigoRaw);
+//   if (cleanCodigo) {
+//     const { rows } = await clientOrPool.query(
+//       `SELECT id
+//        FROM public.franquicias
+//        WHERE estatus = 'activa'
+//          AND UPPER(codigo_referido) = UPPER($1)
+//        LIMIT 1`,
+//       [cleanCodigo.slice(0, 120)]
+//     );
+//     if (rows[0]?.id) return rows[0].id;
+//   }
 
-  const cleanSlug = textoOpcional(slugRaw);
-  if (cleanSlug) {
-    const { rows } = await clientOrPool.query(
-      `SELECT id
-       FROM public.franquicias
-       WHERE estatus = 'activa'
-         AND LOWER(slug) = LOWER($1)
-       LIMIT 1`,
-      [cleanSlug.slice(0, 120)]
-    );
-    if (rows[0]?.id) return rows[0].id;
-  }
+//   const cleanSlug = textoOpcional(slugRaw);
+//   if (cleanSlug) {
+//     const { rows } = await clientOrPool.query(
+//       `SELECT id
+//        FROM public.franquicias
+//        WHERE estatus = 'activa'
+//          AND LOWER(slug) = LOWER($1)
+//        LIMIT 1`,
+//       [cleanSlug.slice(0, 120)]
+//     );
+//     if (rows[0]?.id) return rows[0].id;
+//   }
 
-  return null;
-}
+//   return null;
+// }
 
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
@@ -517,6 +519,8 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
   const alianzaService = createAlianzaCodigosService(pool);
+  const { resolverFranquiciaDesdeRequest } = createResolverFranquiciaService();
+
 
   async function buscarCodigoAlianzaPorInscripcionCd(clientOrPool, inscripcionCdId) {
     if (!inscripcionCdId) return null;
@@ -1200,12 +1204,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         utm_source: utmSourceCapturado
       });
       const slugFranquicia = textoOpcional(body.franquicia_slug || body.slug_franquicia);
-      const franquiciaIdResuelto = await resolverFranquiciaId(
-        client,
-        req,
-        utmSourceCapturado || codigoAlianzaLimpio,
-        slugFranquicia
-      );
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: utmSourceCapturado || codigoAlianzaLimpio,
+        slugRaw: slugFranquicia
+      });
+      
 
       const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
       let personaId = String(body.persona_id || '').trim();
