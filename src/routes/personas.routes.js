@@ -913,12 +913,10 @@ function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const franquiciaIdResuelto = await resolverFranquiciaId(
-        client,
-        req,
-        codigoReferidoParaDb || codigoUnicoAlianza,
-        slugFranquicia
-      );
+      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
+        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+        slugRaw: slugFranquicia
+      });
 
       const personaRes = await client.query(
         `INSERT INTO public.personas (
