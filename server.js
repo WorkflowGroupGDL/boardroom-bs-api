@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit');
 const hubspot = require('@hubspot/api-client');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
 const { Resend } = require('resend');
@@ -72,6 +73,15 @@ const hubspotClient = new hubspot.Client({
   accessToken: process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN,
 });
 const alianzaService = createAlianzaCodigosService(pool);
+
+function tryRequire(relPath) {
+  const fullPath = path.join(__dirname, relPath);
+  if (!fs.existsSync(fullPath) && !fs.existsSync(`${fullPath}.js`)) {
+    console.warn(`[opcional omitido] No existe: ${relPath}`);
+    return null;
+  }
+  return require(fullPath);
+}
 
 // Endpoint de prueba / healthcheck
 app.get('/api/health', (_req, res) => {
@@ -1097,19 +1107,17 @@ app.get('/api/newsletters/rss', async (_req, res) => {
 // =======================================================
 // MULTI TENANT SESSIONS
 // =======================================================
-const { createTenantMiddleware } = require('./src/middleware/tenantContext');
-const { requireTenantApiKey, requireScope } = require('./src/middleware/tenantGuards');
+const tenantContextMod = tryRequire('./src/middleware/tenantContext');
+const tenantGuardsMod = tryRequire('./src/middleware/tenantGuards');
 const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middleware/tenantAuth');
-// const createFranquiciasRouter = require('./src/routes/franquicias.routes');
 const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
 // 1. Middleware multi-tenant (Paso 2)
-const tenantAuthMod = tryRequire('./src/middleware/tenantAuth');
-if (tenantAuthMod?.createTenantAuthMiddleware) {
-  app.use('/api', tenantAuthMod.createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
+if (typeof createTenantAuthMiddleware === 'function') {
+  app.use('/api', createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
 }
 
 // 2. Rutas de franquicias (Paso 3)
-const createFranquiciasRouter = require('./src/routes/franquicias.routes');
+const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
 }
