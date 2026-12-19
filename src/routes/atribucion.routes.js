@@ -14,6 +14,43 @@ function createAtribucionRouter(pool, options = {}) {
   const jwtSecret = options.jwtSecret || process.env.JWT_SECRET || 'boardroom_secret_key_2026';
   const defaultFrontendUrl = process.env.FRONTEND_URL || 'https://boardroom-business.school';
 
+  const allowedFrontendHosts = new Set([
+    new URL(defaultFrontendUrl).hostname,
+    'boardroom-business.school',
+    'www.boardroom-business.school',
+  ]);
+
+  function resolveSafeTarget(rawDest) {
+    const fallbackUrl = new URL('/', defaultFrontendUrl);
+    if (typeof rawDest !== 'string' || !rawDest.trim()) {
+      return fallbackUrl;
+    }
+
+    const trimmed = rawDest.trim();
+
+    // 1. URL completa (solo si pertenece a tu dominio permitido)
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        if (allowedFrontendHosts.has(parsed.hostname)) {
+          return parsed;
+        }
+      } catch {
+        return fallbackUrl;
+      }
+      return fallbackUrl;
+    }
+
+    // 2. Bloquear protocol-relative (ej. //sitio-malicioso.com)
+    if (trimmed.startsWith('//')) {
+      return fallbackUrl;
+    }
+
+    // 3. Ruta interna con o sin "/" inicial (ej. /admisiones.html o admisiones.html)
+    const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    return new URL(normalizedPath, defaultFrontendUrl);
+  }
+
   const redirectLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 60,
@@ -36,13 +73,9 @@ function createAtribucionRouter(pool, options = {}) {
   // Enlace corto seguro: GET /r/:codigo -> 302 a la misma página canónica con token opaco
   router.get('/r/:codigo', redirectLimiter, async (req, res) => {
     const codigo = normalizeCode(req.params.codigo);
-    const rawDest = typeof req.query.to === 'string' ? req.query.to : '/cursos-detalles.html';
-    const safeDest = rawDest.startsWith('/') && !rawDest.startsWith('//')
-      ? rawDest
-      : '/cursos-detalles.html';
 
     try {
-      const targetUrl = new URL(safeDest, defaultFrontendUrl);
+      const targetUrl = resolveSafeTarget(req.query.to);
 
       if (!codigo) {
         return res.redirect(302, targetUrl.toString());
