@@ -800,8 +800,8 @@ function createPersonasRouter(pool) {
     const rolFiltro = String(rol || '').trim().toLowerCase();
     if (rolFiltro === 'alumno') {
       condiciones.push(`a.alumno_id IS NOT NULL`);
-    } else if (rolFiltro === 'docente') {
-      condiciones.push(`d.docente_id IS NOT NULL`);
+    // } else if (rolFiltro === 'docente') {
+    //   condiciones.push(`d.docente_id IS NOT NULL`);
     } else if (rolFiltro === 'prospecto') {
       condiciones.push(`a.alumno_id IS NULL AND d.docente_id IS NULL`);
     }
