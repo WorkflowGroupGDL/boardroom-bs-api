@@ -1099,6 +1099,18 @@ app.get('/api/newsletters/rss', async (_req, res) => {
   }
 });
 
+
+// 1. Middleware multi-tenant (Paso 2)
+const tenantAuthMod = tryRequire('./src/middleware/tenantAuth');
+if (tenantAuthMod?.createTenantAuthMiddleware) {
+  app.use('/api', tenantAuthMod.createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
+}
+
+// 2. Rutas de franquicias (Paso 3)
+const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
+if (typeof createFranquiciasRouter === 'function') {
+  app.use('/api/franquicias', createFranquiciasRouter(pool));
+
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
 // =======================================================
@@ -1193,6 +1205,7 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
+
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
