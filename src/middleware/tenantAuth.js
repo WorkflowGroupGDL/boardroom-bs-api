@@ -1,6 +1,8 @@
 const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ADMIN_ROLES = new Set(['admin', 'superadmin', 'matriz', 'direccion_general']);
 
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
@@ -11,6 +13,17 @@ function hashApiKey(rawKey) {
     .createHash('sha256')
     .update(String(rawKey || '').trim())
     .digest('hex');
+}
+
+function extraerBearerToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string') return null;
+  if (!auth.toLowerCase().startsWith('bearer ')) return null;
+  const token = auth.slice(7).trim();
+  if (!token || token.startsWith('bbs_fk_') || token.startsWith('bbs_live_')) {
+    return null;
+  }
+  return token;
 }
 
 function extraerApiKey(req) {
@@ -57,7 +70,8 @@ function createTenantAuthMiddleware(pool, options = {}) {
     adminHeaderName = 'x-admin-token',
     adminEnvVar = 'ADMIN_API_TOKEN',
     masterKeyEnvVar = 'API_KEY',
-    allowMasterKeyFallback = false
+    allowMasterKeyFallback = false,
+    jwtSecret = process.env.JWT_SECRET || 'boardroom_secret_key_2026',
   } = options;
 
   return async function tenantAuthMiddleware(req, res, next) {
@@ -66,7 +80,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
 
     const rawApiKey = extraerApiKey(req);
 
-    // 1. Autenticación por API Key de franquicia en public.franquicia_api_keys
+    // 1. API Key de franquicia en public.franquicia_api_keys
     if (rawApiKey) {
       try {
         const keyHash = hashApiKey(rawApiKey);
@@ -103,7 +117,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
 
           return res.status(401).json({
             ok: false,
-            error: 'API Key de franquicia inválida o inactiva'
+            error: 'API Key de franquicia inválida o inactiva',
           });
         }
 
@@ -111,7 +125,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
         if (franq.estatus !== 'activa') {
           return res.status(403).json({
             ok: false,
-            error: `La franquicia se encuentra en estatus '${franq.estatus}'`
+            error: `La franquicia se encuentra en estatus '${franq.estatus}'`,
           });
         }
 
@@ -128,13 +142,13 @@ function createTenantAuthMiddleware(pool, options = {}) {
           comision_pct: franq.comision_pct,
           config_json: franq.config_json || {},
           scopes,
-          metadata: franq.metadata || {}
+          metadata: franq.metadata || {},
         };
         req.tenantAuthMode = 'api_key';
 
         pool
           .query('UPDATE public.franquicia_api_keys SET last_used_at = NOW() WHERE id = $1', [
-            franq.key_id
+            franq.key_id,
           ])
           .catch(() => {});
 
@@ -143,12 +157,12 @@ function createTenantAuthMiddleware(pool, options = {}) {
         console.error('Error en tenantAuthMiddleware (franquicia_api_keys):', err);
         return res.status(500).json({
           ok: false,
-          error: 'Error verificando credenciales de franquicia'
+          error: 'Error verificando credenciales de franquicia',
         });
       }
     }
 
-    // 2. Autenticación administrativa / matriz
+    // 2. Token administrativo por cabecera
     const adminTokenEnv = String(process.env[adminEnvVar] || '').trim();
     const adminTokenReq = String(req.headers[adminHeaderName] || '').trim();
     if (adminTokenEnv && adminTokenReq && adminTokenReq === adminTokenEnv) {
@@ -159,18 +173,34 @@ function createTenantAuthMiddleware(pool, options = {}) {
         codigo_referido: null,
         estatus: 'activa',
         scopes: ['*'],
-        metadata: {}
+        metadata: {},
       };
       req.tenantAuthMode = 'admin';
       return next();
     }
 
-    // 3. Sesión de usuario verificada si un middleware previo pobló req.user
+    // 3. Sesión JWT (si req.user no fue poblado antes, intenta verificar Bearer JWT)
+    if (!req.user) {
+      const bearerToken = extraerBearerToken(req);
+      if (bearerToken) {
+        try {
+          const decoded = jwt.verify(bearerToken, jwtSecret);
+          if (decoded && typeof decoded === 'object' && decoded.purpose === 'session') {
+            req.user = decoded;
+          }
+        } catch {
+          // JWT inválido o expirado: se mantiene como anónimo para rutas públicas
+        }
+      }
+    }
+
     if (req.user && typeof req.user === 'object') {
-      const rol = String(req.user.rol || req.user.role || '').toLowerCase();
+      const rol = String(req.user.rol || req.user.role || req.user.user_role || '')
+        .trim()
+        .toLowerCase();
       const userFranquiciaId = esUuid(req.user.franquicia_id) ? req.user.franquicia_id : null;
 
-      if (['admin', 'superadmin', 'matriz', 'direccion_general'].includes(rol)) {
+      if (ADMIN_ROLES.has(rol)) {
         req.tenant = {
           franquicia_id: userFranquiciaId,
           nombre: 'Boardroom Matriz',
@@ -178,7 +208,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
           codigo_referido: null,
           estatus: 'activa',
           scopes: ['*'],
-          metadata: {}
+          metadata: {},
         };
         req.tenantAuthMode = 'session_admin';
         return next();
@@ -187,7 +217,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
       if (userFranquiciaId) {
         req.tenant = {
           franquicia_id: userFranquiciaId,
-          scopes: normalizarScopes(req.user.scopes)
+          scopes: normalizarScopes(req.user.scopes),
         };
         req.tenantAuthMode = 'session_tenant';
         return next();
@@ -197,7 +227,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
     if (!allowUnauthenticated) {
       return res.status(401).json({
         ok: false,
-        error: 'Credenciales de tenant o sesión requeridas'
+        error: 'Credenciales de tenant o sesión requeridas',
       });
     }
 
@@ -225,7 +255,7 @@ function requireTenantScope(requiredScope) {
 
     return res.status(403).json({
       ok: false,
-      error: `Permiso insuficiente para el alcance requerido: ${requiredScope}`
+      error: `Permiso insuficiente para el alcance requerido: ${requiredScope}`,
     });
   };
 }
@@ -236,5 +266,5 @@ module.exports = {
   requireTenantScope,
   requireScope: requireTenantScope,
   hashApiKey,
-  extraerApiKey
+  extraerApiKey,
 };
