@@ -34,6 +34,14 @@ function normalizarBooleano(val, fallback = false) {
   return fallback;
 }
 
+function esTenantRestringido(req) {
+  if (req?.tenantAuthMode !== 'api_key' || !req?.tenant?.franquicia_id) {
+    return false;
+  }
+  const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+  return !scopes.includes('*');
+}
+
 function generarMatricula(prefijo = 'BBS') {
   const anio = new Date().getFullYear();
   const rnd = Math.floor(10000 + Math.random() * 90000);
@@ -323,12 +331,43 @@ async function enviarAHubSpot({
   throw new Error(`HubSpot POST ${createRes.status}: ${JSON.stringify(createRes.data)}`);
 }
 
-module.exports = { enviarAHubSpot };
-
-
-module.exports = function createPersonasRouter(pool) {
+function createPersonasRouter(pool) {
   const router = express.Router();
   const alianzaService = createAlianzaCodigosService(pool);
+
+  async function resolverFranquiciaId(client, req, codigoRaw, slugRaw = null) {
+    if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+      return req.tenant.franquicia_id;
+    }
+
+    const cleanCodigo = limpiarTexto(codigoRaw, 120);
+    if (cleanCodigo) {
+      const { rows } = await client.query(
+        `SELECT id
+         FROM public.franquicias
+         WHERE estatus = 'activa'
+           AND UPPER(codigo_referido) = UPPER($1)
+         LIMIT 1`,
+        [cleanCodigo]
+      );
+      if (rows[0]?.id) return rows[0].id;
+    }
+
+    const cleanSlug = limpiarTexto(slugRaw, 120);
+    if (cleanSlug) {
+      const { rows } = await client.query(
+        `SELECT id
+         FROM public.franquicias
+         WHERE estatus = 'activa'
+           AND LOWER(slug) = LOWER($1)
+         LIMIT 1`,
+        [cleanSlug]
+      );
+      if (rows[0]?.id) return rows[0].id;
+    }
+
+    return null;
+  }
 
   async function registrarBitacora(client, { accion, entidad, registroId, usuarioActor, detalle }) {
     try {
@@ -441,7 +480,7 @@ module.exports = function createPersonasRouter(pool) {
     utmSource = null,
     utmMedium = null,
     utmCampaign = null,
-    vigenciaDias = 8,
+    vigenciaDias = 30,
     metadata = {}
   }) {
     const cleanCodigo = limpiarTexto(codigoReferido || utmSource, 120);
@@ -505,7 +544,7 @@ module.exports = function createPersonasRouter(pool) {
         limpiarTexto(utmSource, 120) || ali.codigo_canonico,
         limpiarTexto(utmMedium, 120),
         limpiarTexto(utmCampaign, 150),
-        Math.max(1, Math.min(365, Math.round(normalizarNumero(vigenciaDias, 8)))),
+        Math.max(1, Math.min(365, Math.round(normalizarNumero(vigenciaDias, 30)))),
         JSON.stringify(metadata || {})
       ]
     );
@@ -721,6 +760,11 @@ module.exports = function createPersonasRouter(pool) {
     const condiciones = [];
     const valores = [];
 
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
+
     const rolFiltro = String(rol || '').trim().toLowerCase();
     if (rolFiltro === 'alumno') {
       condiciones.push(`a.alumno_id IS NOT NULL`);
@@ -784,6 +828,7 @@ module.exports = function createPersonasRouter(pool) {
            p.ciudad_residencia,
            p.fuente_origen,
            p.utm_source,
+           p.franquicia_id,
            p.hubspot_contact_id,
            COALESCE(p.rol_principal, CASE
              WHEN a.alumno_id IS NOT NULL AND d.docente_id IS NOT NULL THEN 'alumno_docente'
@@ -856,6 +901,7 @@ module.exports = function createPersonasRouter(pool) {
     const utmSourceLimpio = limpiarTexto(body.utm_source, 120);
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
+    const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
 
     const client = await pool.connect();
     try {
@@ -863,20 +909,23 @@ module.exports = function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const aliRes = codigoReferidoParaDb
-        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
-        : null;
+      const franquiciaIdResuelto = await resolverFranquiciaId(
+        client,
+        req,
+        codigoReferidoParaDb || codigoUnicoAlianza,
+        slugFranquicia
+      );
 
       const personaRes = await client.query(
         `INSERT INTO public.personas (
            nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
            curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-           fuente_origen, utm_source, rol_principal, notas
+           fuente_origen, utm_source, rol_principal, notas, franquicia_id
          )
          VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8, $9, $10, $11,
-           $12, $13, $14, $15
+           $12, $13, $14, $15, $16::uuid
          )
          RETURNING *`,
         [
@@ -894,7 +943,8 @@ module.exports = function createPersonasRouter(pool) {
           limpiarTexto(body.fuente_origen, 80) || 'control_escolar',
           utmSourceParaDb,
           rolFinal,
-          limpiarTexto(body.notas, 1000)
+          limpiarTexto(body.notas, 1000),
+          franquiciaIdResuelto
         ]
       );
 
@@ -978,6 +1028,7 @@ module.exports = function createPersonasRouter(pool) {
         usuarioActor: body.usuario_actor,
         detalle: {
           rol_principal: rolFinal,
+          franquicia_id: franquiciaIdResuelto,
           alumno_id: alumno?.alumno_id || null,
           docente_id: docente?.docente_id || null,
           atribucion_id: atribucion?.atribucion_id || null,
@@ -1064,6 +1115,7 @@ module.exports = function createPersonasRouter(pool) {
     const utmSourceLimpio = limpiarTexto(body.utm_source, 120);
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
+    const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
 
     const client = await pool.connect();
     let enTransaccion = false;
@@ -1089,9 +1141,12 @@ module.exports = function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const aliRes = codigoReferidoParaDb
-        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
-        : null;
+      const franquiciaIdResuelto = await resolverFranquiciaId(
+        client,
+        req,
+        codigoReferidoParaDb || codigoUnicoAlianza,
+        slugFranquicia
+      );
 
       let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
       if (!personaId && emailPersonal) {
@@ -1123,10 +1178,11 @@ module.exports = function createPersonasRouter(pool) {
                ciudad_residencia = COALESCE($10, ciudad_residencia),
                fuente_origen = COALESCE($11, fuente_origen),
                utm_source = COALESCE($12, utm_source),
+               franquicia_id = COALESCE(franquicia_id, $13::uuid),
                rol_principal = 'alumno',
-               notas = COALESCE($13, notas),
+               notas = COALESCE($14, notas),
                updated_at = NOW()
-           WHERE persona_id = $14::uuid
+           WHERE persona_id = $15::uuid
            RETURNING *`,
           [
             nombre,
@@ -1141,6 +1197,7 @@ module.exports = function createPersonasRouter(pool) {
             limpiarTexto(body.ciudad_residencia, 100),
             limpiarTexto(body.fuente_origen, 80),
             utmSourceParaDb,
+            franquiciaIdResuelto,
             limpiarTexto(body.notas, 1000),
             personaId
           ]
@@ -1151,12 +1208,12 @@ module.exports = function createPersonasRouter(pool) {
           `INSERT INTO public.personas (
              nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
              curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-             fuente_origen, utm_source, rol_principal, notas
+             fuente_origen, utm_source, rol_principal, notas, franquicia_id
            )
            VALUES (
              $1, $2, $3, $4, $5,
              $6, $7, $8, $9, $10, $11,
-             $12, $13, 'alumno', $14
+             $12, $13, 'alumno', $14, $15::uuid
            )
            RETURNING *`,
           [
@@ -1173,7 +1230,8 @@ module.exports = function createPersonasRouter(pool) {
             limpiarTexto(body.ciudad_residencia, 100),
             limpiarTexto(body.fuente_origen, 80) || 'inscripcion_control_escolar',
             utmSourceParaDb,
-            limpiarTexto(body.notas, 1000)
+            limpiarTexto(body.notas, 1000),
+            franquiciaIdResuelto
           ]
         );
         persona = insPersona.rows[0];
@@ -1277,7 +1335,8 @@ module.exports = function createPersonasRouter(pool) {
         metadata: {
           plan_id: planId,
           ciclo_id: cicloId,
-          codigo_alianza: codigoUnicoAlianza || null
+          codigo_alianza: codigoUnicoAlianza || null,
+          franquicia_id: franquiciaIdResuelto
         }
       });
 
@@ -1313,6 +1372,7 @@ module.exports = function createPersonasRouter(pool) {
         detalle: {
           persona_id: persona.persona_id,
           alumno_id: alumno.alumno_id,
+          franquicia_id: franquiciaIdResuelto,
           plan_id: planId,
           ciclo_id: cicloId,
           atribucion_id: atribucion?.atribucion_id || null,
@@ -1358,6 +1418,7 @@ module.exports = function createPersonasRouter(pool) {
           nombre_plan: plan.nombre_plan,
           ciclo_id: cicloId,
           estatus: inscripcion.estatus,
+          franquicia_id: franquiciaIdResuelto,
           atribucion_id: atribucion?.atribucion_id || null,
           atribucion,
           codigo_alianza: codigoUnicoAlianza || null,
@@ -1439,6 +1500,7 @@ module.exports = function createPersonasRouter(pool) {
       null;
 
     const codigoReferidoLimpio = limpiarTexto(codigo_referido, 80);
+    const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
 
     // Código único exclusivo para alianza_codigos (nunca cae desde utm_source; soporta respaldo en body.metadata)
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
@@ -1517,9 +1579,12 @@ module.exports = function createPersonasRouter(pool) {
 
       const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
       const utmSourceParaDb = utmSourceLimpio || null;
-      const aliRes = codigoReferidoParaDb
-        ? await resolverAliadoPorCodigo(client, codigoReferidoParaDb)
-        : null;
+      const franquiciaIdResuelto = await resolverFranquiciaId(
+        client,
+        req,
+        codigoReferidoParaDb || codigoUnicoAlianza,
+        slugFranquicia
+      );
 
       const personaBuscada = await client.query(
         `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
@@ -1545,8 +1610,9 @@ module.exports = function createPersonasRouter(pool) {
                utm_source = COALESCE(NULLIF($12, ''), utm_source),
                rol_principal = COALESCE(NULLIF($13, ''), rol_principal),
                notas = COALESCE(NULLIF($14, ''), notas),
+               franquicia_id = COALESCE(franquicia_id, $15::uuid),
                updated_at = NOW()
-           WHERE persona_id = $15::uuid`,
+           WHERE persona_id = $16::uuid`,
           [
             nombre ? String(nombre).trim() : '',
             apellido_paterno ? String(apellido_paterno).trim() : '',
@@ -1562,6 +1628,7 @@ module.exports = function createPersonasRouter(pool) {
             utmSourceParaDb || '',
             rolPrincipalLimpio || '',
             notasLimpias || '',
+            franquiciaIdResuelto,
             personaId
           ]
         );
@@ -1570,9 +1637,9 @@ module.exports = function createPersonasRouter(pool) {
           `INSERT INTO public.personas (
              nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
              curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-             fuente_origen, utm_source, rol_principal, notas
+             fuente_origen, utm_source, rol_principal, notas, franquicia_id
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid)
            RETURNING persona_id`,
           [
             nombre ? String(nombre).trim() : '',
@@ -1589,7 +1656,8 @@ module.exports = function createPersonasRouter(pool) {
             fuenteOrigenLimpia,
             utmSourceParaDb,
             rolPrincipalLimpio,
-            notasLimpias
+            notasLimpias,
+            franquiciaIdResuelto
           ]
         );
         personaId = personaNueva.rows[0].persona_id;
@@ -1691,7 +1759,8 @@ module.exports = function createPersonasRouter(pool) {
             plan_id: planIdNum,
             ciclo_ingreso_id: cicloIdNum,
             matricula,
-            codigo_alianza: codigoUnicoAlianza || null
+            codigo_alianza: codigoUnicoAlianza || null,
+            franquicia_id: franquiciaIdResuelto
           }
         });
       }
@@ -1806,6 +1875,7 @@ module.exports = function createPersonasRouter(pool) {
               codigo_referido: codigoReferidoParaDb,
               codigo_alianza: codigoUnicoAlianza || null,
               atribucion_id: atribucionRegistrada?.atribucion_id || null,
+              franquicia_id: franquiciaIdResuelto,
               password_hash_enviado: Boolean(passwordHash)
             }),
             'exitoso'
@@ -1822,6 +1892,7 @@ module.exports = function createPersonasRouter(pool) {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
+          franquicia_id: franquiciaIdResuelto,
           codigo_alianza: codigoUnicoAlianza,
           alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
@@ -1856,7 +1927,8 @@ module.exports = function createPersonasRouter(pool) {
               utm_source: utmSourceParaDb,
               codigo_referido: codigoReferidoParaDb,
               codigo_alianza: codigoUnicoAlianza || null,
-              atribucion_id: atribucionRegistrada?.atribucion_id || null
+              atribucion_id: atribucionRegistrada?.atribucion_id || null,
+              franquicia_id: franquiciaIdResuelto
             }),
             'error',
             hsError.message
@@ -1875,6 +1947,7 @@ module.exports = function createPersonasRouter(pool) {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
+          franquicia_id: franquiciaIdResuelto,
           codigo_alianza: codigoUnicoAlianza,
           alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
@@ -2191,4 +2264,7 @@ module.exports = function createPersonasRouter(pool) {
   });
 
   return router;
-};
+}
+
+createPersonasRouter.enviarAHubSpot = enviarAHubSpot;
+module.exports = createPersonasRouter;

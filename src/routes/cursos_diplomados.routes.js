@@ -336,6 +336,47 @@ function extraerCodigoAlianzaCurso({ codigo_alianza, codigo, codigo_referido, ut
   return null;
 }
 
+function esTenantRestringido(req) {
+  if (req?.tenantAuthMode !== 'api_key' || !req?.tenant?.franquicia_id) {
+    return false;
+  }
+  const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+  return !scopes.includes('*');
+}
+
+async function resolverFranquiciaId(clientOrPool, req, codigoRaw, slugRaw = null) {
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    return req.tenant.franquicia_id;
+  }
+
+  const cleanCodigo = textoOpcional(codigoRaw);
+  if (cleanCodigo) {
+    const { rows } = await clientOrPool.query(
+      `SELECT id
+       FROM public.franquicias
+       WHERE estatus = 'activa'
+         AND UPPER(codigo_referido) = UPPER($1)
+       LIMIT 1`,
+      [cleanCodigo.slice(0, 120)]
+    );
+    if (rows[0]?.id) return rows[0].id;
+  }
+
+  const cleanSlug = textoOpcional(slugRaw);
+  if (cleanSlug) {
+    const { rows } = await clientOrPool.query(
+      `SELECT id
+       FROM public.franquicias
+       WHERE estatus = 'activa'
+         AND LOWER(slug) = LOWER($1)
+       LIMIT 1`,
+      [cleanSlug.slice(0, 120)]
+    );
+    if (rows[0]?.id) return rows[0].id;
+  }
+
+  return null;
+}
 
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
@@ -349,7 +390,7 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
   utmSource,
   utmMedium,
   utmCampaign,
-  vigenciaDias = 8,
+  vigenciaDias = 30,
   metadata = {}
 }) {
   const codigoLimpio = limpiarCodigoReferido(codigoReferido || codigoAlianza || utmSource);
@@ -379,7 +420,7 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
   }
 
   const codigoCanonico = codigoAlianzaNorm || aliado.codigo_referido || codigoLimpio;
-  const diasVigencia = Math.max(1, Math.min(365, Number(aliado.dias_garantia || vigenciaDias || 8)));
+  const diasVigencia = Math.max(1, Math.min(365, Number(aliado.dias_garantia || vigenciaDias || 30)));
   const emailNorm = correoProspecto ? String(correoProspecto).trim().toLowerCase() : null;
 
   if (personaId || emailNorm) {
@@ -472,8 +513,6 @@ async function registrarAtribucionAlianzaEnInscripcion(client, {
     atribucion: atribRes.rows[0]
   };
 }
-
-
 
 module.exports = function createCursosDiplomadosRouter(pool) {
   const router = express.Router();
@@ -1013,6 +1052,11 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     const condiciones = [];
     const valores = [];
 
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
+
     if (String(curso_id).trim()) {
       if (!UUID_REGEX.test(String(curso_id).trim())) {
         return res.status(400).json({ ok: false, error: 'curso_id inválido' });
@@ -1070,6 +1114,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
            p.apellido_materno,
            p.email_personal,
            p.telefono_movil,
+           p.franquicia_id,
            al.matricula,
            COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado,
            GREATEST(i.monto_neto - COALESCE(pg.total_pagado, 0), 0)::numeric(12,2) AS saldo_pendiente,
@@ -1154,6 +1199,13 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         codigo_referido: body.codigo_referido,
         utm_source: utmSourceCapturado
       });
+      const slugFranquicia = textoOpcional(body.franquicia_slug || body.slug_franquicia);
+      const franquiciaIdResuelto = await resolverFranquiciaId(
+        client,
+        req,
+        utmSourceCapturado || codigoAlianzaLimpio,
+        slugFranquicia
+      );
 
       const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
       let personaId = String(body.persona_id || '').trim();
@@ -1196,22 +1248,23 @@ module.exports = function createCursosDiplomadosRouter(pool) {
             apellido_materno: perRow.apellido_materno || apellidoMaterno,
             email_personal: perRow.email_personal || emailPersonal
           };
-          if (utmSourceCapturado) {
+          if (utmSourceCapturado || franquiciaIdResuelto) {
             await client.query(
               `UPDATE public.personas
-               SET utm_source = COALESCE(utm_source, $1)
-               WHERE persona_id = $2::uuid`,
-              [utmSourceCapturado, personaId]
+               SET utm_source = COALESCE(utm_source, $1),
+                   franquicia_id = COALESCE(franquicia_id, $2::uuid)
+               WHERE persona_id = $3::uuid`,
+              [utmSourceCapturado, franquiciaIdResuelto, personaId]
             );
           }
         } else {
           const newPer = await client.query(
             `INSERT INTO public.personas (
-               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, utm_source
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, utm_source, franquicia_id
              )
-             VALUES ($1, $2, $3, $4, $5, $6)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)
              RETURNING persona_id, nombre, apellido_paterno, apellido_materno, email_personal`,
-            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, utmSourceCapturado]
+            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, utmSourceCapturado, franquiciaIdResuelto]
           );
           const perRow = newPer.rows[0];
           personaId = perRow.persona_id;
@@ -1244,12 +1297,13 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           apellido_materno: perRow.apellido_materno,
           email_personal: perRow.email_personal
         };
-        if (utmSourceCapturado) {
+        if (utmSourceCapturado || franquiciaIdResuelto) {
           await client.query(
             `UPDATE public.personas
-             SET utm_source = COALESCE(utm_source, $1)
-             WHERE persona_id = $2::uuid`,
-            [utmSourceCapturado, personaId]
+             SET utm_source = COALESCE(utm_source, $1),
+                 franquicia_id = COALESCE(franquicia_id, $2::uuid)
+             WHERE persona_id = $3::uuid`,
+            [utmSourceCapturado, franquiciaIdResuelto, personaId]
           );
         }
       }
@@ -1369,9 +1423,10 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           tipo_programa: curso.tipo,
           modalidad_precio: modalidadPrecio || 'base',
           folio_inscripcion: folioInscripcion,
-          codigo_alianza: codigoAlianzaLimpio || null
+          codigo_alianza: codigoAlianzaLimpio || null,
+          franquicia_id: franquiciaIdResuelto
         }
-      });      
+      });
 
       await client.query('COMMIT');
 
@@ -1443,6 +1498,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         ok: true,
         data: inscripcion,
         pago_inicial: pagoInicial,
+        franquicia_id: franquiciaIdResuelto,
         alianza: atribucionAlianza,
         alianza_eventos_encolados: alianzaEventosEncolados
       });

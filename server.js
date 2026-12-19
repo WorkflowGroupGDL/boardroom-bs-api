@@ -89,6 +89,25 @@ app.get('/api/wakeup', async (_req, res) => {
 });
 
 // =======================================================
+// TENANT MIDDLEWARE
+// =======================================================
+// 1. Middleware global de tenant (modo híbrido: API key si viene, público si no)
+const resolveTenant = createTenantMiddleware(pool);
+app.use('/api', resolveTenant);
+
+// 2. Rutas de negocio (ya reciben req.tenant y req.tenantAuthMode)
+app.use('/api/cursos-diplomados', require('./routes/inscripciones'));
+app.use('/api/admisiones', require('./routes/admisiones'));
+
+// 3. Rutas exclusivas de franquiciatarios (exigen API key + scope)
+app.use(
+  '/api/franquicia',
+  requireTenantApiKey,
+  requireScope('leads:write'),
+  require('./routes/franquicia')
+);
+
+// =======================================================
 // VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
 // =======================================================
 const EXPECTED_UTM_SOURCE = 'trantiaxbbs';
@@ -1095,6 +1114,9 @@ app.get('/api/newsletters/rss', async (_req, res) => {
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
 // =======================================================
+const { createTenantMiddleware } = require('./src/middleware/tenantContext');
+const { requireTenantApiKey, requireScope } = require('./src/middleware/tenantGuards');
+
 const apiKeyAuth = require('./src/middleware/apiKey');
 
 const menusRoutes = require('./src/routes/menus.routes');
@@ -1186,6 +1208,29 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
+
+// =======================================================
+// MULTI TENANT
+// =======================================================
+const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middleware/tenantAuth');
+const createFranquiciasRouter = require('./src/routes/franquicias.routes');
+const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
+
+function mountMultiTenantRoutes(app, pool) {
+  // 1. Middleware global de tenant (no bloquea rutas públicas; valida API Keys y Admin Token)
+  app.use(createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
+
+  // 2. Rutas de franquicias (incluye GET /api/franquicias/publica/:slug)
+  app.use('/api/franquicias', createFranquiciasRouter(pool));
+
+  // 3. Rutas de cursos y diplomados (ya integradas con franquicia_id y esTenantRestringido)
+  app.use('/api/cursos-diplomados', createCursosDiplomadosRouter(pool));
+
+  // Ejemplo de protección estricta para un reporte privado de matriz/tenant:
+  // app.get('/api/reportes/franquicias', requireTenantScope('read:inscripciones'), handler);
+}
+
+module.exports = { mountMultiTenantRoutes };
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
