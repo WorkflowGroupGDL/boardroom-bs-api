@@ -1114,7 +1114,14 @@ const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middle
 const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
 // 1. Middleware multi-tenant (Paso 2)
 if (typeof createTenantAuthMiddleware === 'function') {
-  app.use('/api', createTenantAuthMiddleware(pool, { allowUnauthenticated: true }));
+  app.use(
+    '/api',
+    createTenantAuthMiddleware(pool, {
+      allowUnauthenticated: true,
+      allowMasterKeyFallback: true,
+    })
+  );
+  
 }
 
 // 2. Rutas de franquicias (Paso 3)

@@ -70,7 +70,7 @@ function createTenantAuthMiddleware(pool, options = {}) {
     adminHeaderName = 'x-admin-token',
     adminEnvVar = 'ADMIN_API_TOKEN',
     masterKeyEnvVar = 'API_KEY',
-    allowMasterKeyFallback = false,
+    allowMasterKeyFallback = true,
     jwtSecret = process.env.JWT_SECRET || 'boardroom_secret_key_2026',
   } = options;
 
