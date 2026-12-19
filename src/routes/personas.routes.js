@@ -779,15 +779,24 @@ function createPersonasRouter(pool) {
   });
 
   router.get('/', async (req, res) => {
-    const { rol = '', q = '', estatus = '' } = req.query || {};
+    const {
+      rol = '',
+      tiene_rol = '',
+      excluir_rol = '',
+      excluir_plan_id = '',
+      q = '',
+      estatus = '',
+      limit = '',
+      offset = ''
+    } = req.query || {};
     const condiciones = [];
     const valores = [];
-
+    
     if (esTenantRestringido(req)) {
       valores.push(req.tenant.franquicia_id);
       condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
     }
-
+    
     const rolFiltro = String(rol || '').trim().toLowerCase();
     if (rolFiltro === 'alumno') {
       condiciones.push(`a.alumno_id IS NOT NULL`);
@@ -796,6 +805,21 @@ function createPersonasRouter(pool) {
     } else if (rolFiltro === 'prospecto') {
       condiciones.push(`a.alumno_id IS NULL AND d.docente_id IS NULL`);
     }
+    
+    const rolExpr = `
+      COALESCE(
+        NULLIF(p.rol_principal, ''),
+        CASE
+          WHEN a.alumno_id IS NOT NULL AND d.docente_id IS NOT NULL THEN 'alumno_docente'
+          WHEN a.alumno_id IS NOT NULL THEN 'alumno'
+          WHEN d.docente_id IS NOT NULL THEN 'docente'
+          ELSE 'prospecto'
+        END
+      )
+    `;
+    // ... resto de tieneRolArr, excluirRolArr y excluirPlanId
+    
+
 
     if (limpiarTexto(estatus, 40)) {
       valores.push(limpiarTexto(estatus, 40));
