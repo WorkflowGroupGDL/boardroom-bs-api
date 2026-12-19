@@ -10,11 +10,6 @@ const { Pool } = require('pg');
 const { Resend } = require('resend');
 const verifySession = require('./verifySession');
 const { createAlianzaCodigosService } = require('./src/services/alianzaCodigos.service');
-const { createTenantMiddleware } = require('./src/middleware/tenantContext');
-const { requireTenantApiKey, requireScope } = require('./src/middleware/tenantGuards');
-const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middleware/tenantAuth');
-const createFranquiciasRouter = require('./src/routes/franquicias.routes');
-const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -1099,7 +1094,14 @@ app.get('/api/newsletters/rss', async (_req, res) => {
   }
 });
 
-
+// =======================================================
+// MULTI TENANT SESSIONS
+// =======================================================
+const { createTenantMiddleware } = require('./src/middleware/tenantContext');
+const { requireTenantApiKey, requireScope } = require('./src/middleware/tenantGuards');
+const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middleware/tenantAuth');
+// const createFranquiciasRouter = require('./src/routes/franquicias.routes');
+const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
 // 1. Middleware multi-tenant (Paso 2)
 const tenantAuthMod = tryRequire('./src/middleware/tenantAuth');
 if (tenantAuthMod?.createTenantAuthMiddleware) {
@@ -1110,7 +1112,7 @@ if (tenantAuthMod?.createTenantAuthMiddleware) {
 const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
-
+}
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
 // =======================================================
