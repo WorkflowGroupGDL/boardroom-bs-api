@@ -18,6 +18,13 @@ module.exports = function apiKeyAuth(req, res, next) {
   const b = Buffer.from(configuredKey, 'utf8');
 
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    console.warn('[apiKeyAuth] 401', {
+      path: req.originalUrl,
+      hasHeader: Boolean(providedKey),
+      providedLen: a.length,
+      expectedLen: b.length,
+      origin: req.get('origin') || null,
+    });
     res.setHeader('WWW-Authenticate', 'ApiKey realm="EscuelaNegociosAPI"');
     return res.status(401).json({
       ok: false,
