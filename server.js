@@ -105,16 +105,13 @@ app.use('/api', createTenantAuthMiddleware(pool, { allowUnauthenticated: true })
 app.use('/api/franquicias', createFranquiciasRouter(pool));
 
 // 2. Rutas de negocio (ya reciben req.tenant y req.tenantAuthMode)
-app.use('/api/cursos-diplomados', require('./routes/inscripciones'));
-app.use('/api/admisiones', require('./routes/admisiones'));
+publicCursosDiplomadosRouter.post('/inscripciones', publicAdmissionLimiter, (req, res, next) => {
+  req.url = '/inscripciones';
+  return cursosDiplomadosRoutes(req, res, next);
+});
+app.use('/api/cursos-diplomados', publicCursosDiplomadosRouter);
+app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
 
-// 3. Rutas exclusivas de franquiciatarios (exigen API key + scope)
-app.use(
-  '/api/franquicia',
-  requireTenantApiKey,
-  requireScope('leads:write'),
-  require('./routes/franquicia')
-);
 
 // =======================================================
 // VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
