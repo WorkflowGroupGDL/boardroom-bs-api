@@ -1109,7 +1109,7 @@ if (tenantAuthMod?.createTenantAuthMiddleware) {
 }
 
 // 2. Rutas de franquicias (Paso 3)
-const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
+const createFranquiciasRouter = require('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
 }
