@@ -726,6 +726,7 @@ app.post('/api/login', async (req, res) => {
         email: cleanEmail,
         firstname: contact.properties?.firstname || '',
         lastname: contact.properties?.lastname || '',
+        user_role: userRole,
       },
     });
   } catch (error) {
