@@ -1121,6 +1121,14 @@ const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
 }
+
+// 3. Rutas Franquicitarias
+const createAtribucionRouter = tryRequire('./src/routes/atribucion.routes');
+if (typeof createAtribucionRouter === 'function') {
+  app.use('/', createAtribucionRouter(pool, { jwtSecret: JWT_SECRET }));
+}
+
+
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
 // =======================================================
