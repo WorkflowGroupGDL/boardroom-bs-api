@@ -1384,16 +1384,13 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
-const jwt = require('jsonwebtoken');
 const catalogosRouter = require('./src/catalogos/routes');
 
 app.set('pool', pool);
 
 function authCatalogosEscritura(req, res, next) {
-  // 1. Si ya viene req.user de un middleware previo
   let user = req.user || null;
 
-  // 2. Si req.user aún no está poblado, decodifica el Bearer JWT aquí mismo
   if (!user) {
     const authHeader = String(req.headers.authorization || '');
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -1421,7 +1418,6 @@ function authCatalogosEscritura(req, res, next) {
     return next();
   }
 
-  // 3. Si no hay JWT válido de admin/superadmin, exigir x-api-key
   return apiKeyAuth(req, res, next);
 }
 
@@ -1436,7 +1432,6 @@ app.use(
   },
   catalogosRouter
 );
-
 
 app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
