@@ -49,7 +49,15 @@ const corsOptions = {
     return callback(new Error('Origen no permitido por CORS'));
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key', 'x-admin-token', 'X-Referral-Source'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'x-api-key',
+    'x-admin-token',
+    'x-tenant-id',
+    'x-franquicia-id',
+    'X-Referral-Source',
+  ],
 };
 
 app.use(cors(corsOptions));
@@ -83,7 +91,7 @@ function tryRequire(relPath) {
   return require(fullPath);
 }
 
-// Endpoint de prueba / healthcheck
+// Healthcheck y wakeup
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', message: 'API de Boardroom Business School activa' });
 });
@@ -97,8 +105,6 @@ app.get('/api/wakeup', async (_req, res) => {
     res.status(503).json({ status: 'waking_up' });
   }
 });
-
-
 
 // =======================================================
 // VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
@@ -175,7 +181,6 @@ app.post('/api/utm/clear', (_req, res) => {
 // =======================================================
 // API DE USUARIOS DE LA PÁGINA WEB (HUBSPOT)
 // =======================================================
-
 async function registrarContactoWeb(req, res) {
   const {
     email,
@@ -336,25 +341,25 @@ app.get('/api/catalogos-registro', async (_req, res) => {
 
     const [planesRes, ciclosRes] = await Promise.all([
       pool.query(planesQuery),
-      pool.query(ciclosQuery)
+      pool.query(ciclosQuery),
     ]);
 
     const planes = planesRes.rows.map((p) => ({
       plan_id: p.plan_id,
       clave_plan: p.clave_plan ?? p.codigo_plan ?? p.clave ?? '',
-      nombre_plan: p.nombre_plan ?? p.nombre ?? p.titulo ?? `Plan #${p.plan_id}`
+      nombre_plan: p.nombre_plan ?? p.nombre ?? p.titulo ?? `Plan #${p.plan_id}`,
     }));
 
     return res.status(200).json({
       ok: true,
       planes,
-      ciclos: ciclosRes.rows
+      ciclos: ciclosRes.rows,
     });
   } catch (error) {
     console.error('Error en GET /api/catalogos-registro:', error);
     return res.status(500).json({
       ok: false,
-      error: 'Error al obtener los catálogos de planes y ciclos escolares.'
+      error: 'Error al obtener los catálogos de planes y ciclos escolares.',
     });
   }
 });
@@ -643,7 +648,7 @@ app.post('/api/change-password', verifySession, async (req, res) => {
   }
 });
 
-// --- API INICIO DE SESIÓN ---
+// --- API INICIO DE SESIÓN (HUBSPOT + PUENTE usuarios_administrativos) ---
 app.post('/api/login', async (req, res) => {
   const { email, password } = req.body || {};
 
@@ -703,14 +708,83 @@ app.post('/api/login', async (req, res) => {
       });
     }
 
-    const userRole = contact.properties?.user_role || 'Cliente';
+    const contactId = String(contact.id);
+
+    const adminQuery = `
+      SELECT
+        ua.usuario_id,
+        ua.persona_id,
+        ua.rol_id,
+        ua.nombre_usuario,
+        ua.email_acceso,
+        ua.nombre_mostrar,
+        ua.departamento,
+        ua.estatus,
+        ua.franquicia_id,
+        COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
+        cr.codigo AS rol_codigo,
+        cr.nombre AS rol_nombre
+      FROM public.usuarios_administrativos ua
+      LEFT JOIN public.catalogo_roles cr
+        ON cr.codigo = ua.rol_id::text
+      WHERE ua.estatus = 'activo'
+        AND (
+          (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id = $1)
+          OR LOWER(TRIM(ua.email_acceso)) = $2
+        )
+      ORDER BY CASE WHEN ua.hubspot_contact_id = $1 THEN 0 ELSE 1 END
+      LIMIT 1
+    `;
+
+    let adminRow = null;
+    try {
+      const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
+      adminRow = rows[0] || null;
+    } catch (dbErr) {
+      console.error('Error consultando usuarios_administrativos en login:', dbErr.message);
+      return res.status(500).json({
+        success: false,
+        message: 'Error interno al verificar permisos administrativos.',
+      });
+    }
+
+    const isStaff = Boolean(adminRow);
+    const esAlcanceGlobal = Boolean(adminRow?.es_alcance_global);
+    const franquiciaId = esAlcanceGlobal ? null : (adminRow?.franquicia_id || null);
+    const rolId = adminRow?.rol_id ?? null;
+    const userRole =
+      adminRow?.rol_codigo ||
+      adminRow?.rol_nombre ||
+      contact.properties?.user_role ||
+      'Cliente';
+
+    if (adminRow) {
+      pool
+        .query(
+          `UPDATE public.usuarios_administrativos
+           SET hubspot_contact_id = COALESCE(hubspot_contact_id, $2),
+               ultimo_acceso = NOW(),
+               updated_at = NOW()
+           WHERE usuario_id = $1`,
+          [adminRow.usuario_id, contactId]
+        )
+        .catch((updErr) => {
+          console.warn('No se pudo actualizar ultimo_acceso:', updErr.message);
+        });
+    }
 
     const token = jwt.sign(
       {
-        contactId: String(contact.id),
-        id: String(contact.id),
+        contactId,
+        id: contactId,
         email: cleanEmail,
         user_role: userRole,
+        is_staff: isStaff,
+        usuario_id: adminRow?.usuario_id || null,
+        persona_id: adminRow?.persona_id || null,
+        rol_id: rolId,
+        franquicia_id: franquiciaId,
+        es_alcance_global: esAlcanceGlobal,
         purpose: 'session',
       },
       JWT_SECRET,
@@ -722,11 +796,19 @@ app.post('/api/login', async (req, res) => {
       message: 'Inicio de sesión exitoso.',
       token,
       user: {
-        id: String(contact.id),
+        id: contactId,
         email: cleanEmail,
         firstname: contact.properties?.firstname || '',
         lastname: contact.properties?.lastname || '',
         user_role: userRole,
+        is_staff: isStaff,
+        usuario_id: adminRow?.usuario_id || null,
+        persona_id: adminRow?.persona_id || null,
+        rol_id: rolId,
+        franquicia_id: franquiciaId,
+        es_alcance_global: esAlcanceGlobal,
+        nombre_mostrar: adminRow?.nombre_mostrar || '',
+        departamento: adminRow?.departamento || '',
       },
     });
   } catch (error) {
@@ -778,7 +860,13 @@ app.get('/api/profile', verifySession, async (req, res) => {
         empresa: props.empresa || props.company || '',
         field_of_study: props.field_of_study || '',
         military_status: props.military_status || '',
-        user_role: props.user_role || '',
+        user_role: req.user.user_role || props.user_role || '',
+        is_staff: Boolean(req.user.is_staff),
+        usuario_id: req.user.usuario_id || null,
+        persona_id: req.user.persona_id || null,
+        rol_id: req.user.rol_id ?? null,
+        franquicia_id: req.user.es_alcance_global ? null : (req.user.franquicia_id || null),
+        es_alcance_global: Boolean(req.user.es_alcance_global),
       },
     });
   } catch (error) {
@@ -998,7 +1086,6 @@ app.post('/api/webhooks/hubspot', (req, res) => {
 // =======================================================
 // NEWSLETTERS & NOTICIAS RSS
 // =======================================================
-
 function escapeXml(str = '') {
   return String(str)
     .replace(/&/g, '&amp;')
@@ -1106,36 +1193,48 @@ app.get('/api/newsletters/rss', async (_req, res) => {
 });
 
 // =======================================================
-// MULTI TENANT SESSIONS
+// MULTI TENANT SESSIONS & GUARDS
 // =======================================================
-const tenantContextMod = tryRequire('./src/middleware/tenantContext');
-const tenantGuardsMod = tryRequire('./src/middleware/tenantGuards');
-const { createTenantAuthMiddleware, requireTenantScope } = require('./src/middleware/tenantAuth');
+tryRequire('./src/middleware/tenantContext');
+tryRequire('./src/middleware/tenantGuards');
+const { createTenantAuthMiddleware } = require('./src/middleware/tenantAuth');
 const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
-// 1. Middleware multi-tenant (Paso 2)
+
 if (typeof createTenantAuthMiddleware === 'function') {
   app.use(
     '/api',
     createTenantAuthMiddleware(pool, {
       allowUnauthenticated: true,
-      allowMasterKeyFallback: true,
+      allowMasterKeyFallback: false,
     })
   );
-  
 }
 
-// 2. Rutas de franquicias (Paso 3)
+function requireAdminTenantScope(req, res, next) {
+  const user = req.user;
+  if (!user || !user.is_staff) {
+    return res.status(403).json({ ok: false, error: 'Acceso administrativo requerido' });
+  }
+  if (user.es_alcance_global) {
+    req.tenantScope = { global: true, franquicia_id: null };
+    return next();
+  }
+  if (!user.franquicia_id) {
+    return res.status(403).json({ ok: false, error: 'Usuario sin franquicia asignada' });
+  }
+  req.tenantScope = { global: false, franquicia_id: user.franquicia_id };
+  return next();
+}
+
 const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
 }
 
-// 3. Rutas Franquicitarias
 const createAtribucionRouter = tryRequire('./src/routes/atribucion.routes');
 if (typeof createAtribucionRouter === 'function') {
   app.use('/', createAtribucionRouter(pool, { jwtSecret: JWT_SECRET }));
 }
-
 
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
@@ -1180,7 +1279,6 @@ app.use('/api/constancias', apiKeyAuth, constanciasRoutes);
 
 const personasRoutes = require('./src/routes/personas.routes')(pool);
 
-// Rutas públicas de admisiones y catálogo (SIN x-api-key)
 const publicPersonasRouter = express.Router();
 publicPersonasRouter.get('/catalogo-inscripcion', (req, res, next) => {
   req.url = '/catalogo-inscripcion';
@@ -1191,8 +1289,6 @@ publicPersonasRouter.post('/registro-alumno-db', publicAdmissionLimiter, (req, r
   return personasRoutes(req, res, next);
 });
 app.use('/api/personas', publicPersonasRouter);
-
-// Resto de /api/personas protegido (SÍ requiere x-api-key)
 app.use('/api/personas', apiKeyAuth, personasRoutes);
 
 const operacionCeRoutes = require('./src/routes/operacion_ce.routes')(pool);
@@ -1209,15 +1305,12 @@ app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
 
 const cursosDiplomadosRoutes = createCursosDiplomadosRouter(pool);
 
-// Ruta pública de inscripción desde cursos-detalles.html y diplomados-detalles.html (SIN x-api-key)
 const publicCursosDiplomadosRouter = express.Router();
 publicCursosDiplomadosRouter.post('/inscripciones', publicAdmissionLimiter, (req, res, next) => {
   req.url = '/inscripciones';
   return cursosDiplomadosRoutes(req, res, next);
 });
 app.use('/api/cursos-diplomados', publicCursosDiplomadosRouter);
-
-// Resto de /api/cursos-diplomados protegido (SÍ requiere x-api-key)
 app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
 
 const cohortesRoutes = require('./src/routes/cohortes.routes')(pool);
@@ -1234,20 +1327,18 @@ app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
 app.set('pool', pool);
 const catalogosRouter = require('./src/catalogos/routes');
+app.use(
+  '/api/catalogos',
+  (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      return next();
+    }
+    return apiKeyAuth(req, res, next);
+  },
+  catalogosRouter
+);
 
-// Lectura pública/operativa (si necesitas exigir apiKeyAuth también en GET, pásalo aquí)
-app.use('/api/catalogos', catalogosRouter);
-
-// Escrituras protegidas con x-api-key (evita 404 por falta de auth en mutaciones)
-const catalogosWriteRouter = require('./src/catalogos/routes');
-app.use('/api/catalogos', (req, res, next) => {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-    return next();
-  }
-  return apiKeyAuth(req, res, next);
-}, catalogosWriteRouter);
-
-
+app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
