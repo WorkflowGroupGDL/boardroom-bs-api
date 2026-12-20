@@ -1,16 +1,16 @@
 const express = require('express');
 const router = express.Router();
 
+function getPool(req) {
+  return req.app.get('pool');
+}
+
 let fallbackPool = null;
 try {
   const db = require('../../db');
   fallbackPool = db.pool || db;
 } catch (_) {
   fallbackPool = null;
-}
-
-function getPool(req) {
-  return req.app.get('pool') || fallbackPool;
 }
 
 const TABLAS_CATALOGO = {
@@ -81,29 +81,33 @@ router.get('/', (_req, res) => {
   });
 });
 
+function getPool(req) {
+    return req.app.get('pool') || fallbackPool;
+  }
+
 // Roles (PostgreSQL)
 router.get('/roles', async (req, res) => {
-  try {
-    const pool = getPool(req);
-    if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
-
-    const incluirInactivos = req.query.incluir_inactivos === '1' || req.query.all === '1';
-    const sql = incluirInactivos
-      ? `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
-         FROM public.catalogo_roles
-         ORDER BY orden ASC, nombre ASC`
-      : `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
-         FROM public.catalogo_roles
-         WHERE activo = TRUE
-         ORDER BY orden ASC, nombre ASC`;
-
-    const { rows } = await pool.query(sql);
-    return res.json({ ok: true, data: rows });
-  } catch (err) {
-    console.error('[GET /api/catalogos/roles]', err);
-    return res.status(500).json({ ok: false, error: 'Error al consultar catálogo de roles' });
-  }
-});
+    try {
+      const pool = getPool(req);
+      if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+  
+      const incluirInactivos = req.query.incluir_inactivos === '1' || req.query.all === '1';
+      const sql = incluirInactivos
+        ? `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
+           FROM public.catalogo_roles
+           ORDER BY orden ASC, nombre ASC`
+        : `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
+           FROM public.catalogo_roles
+           WHERE activo = TRUE
+           ORDER BY orden ASC, nombre ASC`;
+  
+      const { rows } = await pool.query(sql);
+      return res.json({ ok: true, data: rows });
+    } catch (err) {
+      console.error('[GET /api/catalogos/roles]', err);
+      return res.status(500).json({ ok: false, error: 'Error al consultar catálogo de roles' });
+    }
+  });
 
 router.post('/roles', async (req, res) => {
   try {
