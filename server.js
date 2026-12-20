@@ -1396,16 +1396,31 @@ function authCatalogosEscritura(req, res, next) {
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     if (match) {
       try {
-        const secret = process.env.JWT_SECRET || process.env.SESSION_SECRET;
-        if (secret) {
-          user = jwt.verify(match[1], secret);
-          req.user = user;
+        const decoded = jwt.verify(match[1].trim(), JWT_SECRET);
+        if (decoded && typeof decoded === 'object' && (!decoded.purpose || decoded.purpose === 'session')) {
+          user = decoded;
+          req.user = decoded;
         }
       } catch (err) {
         console.warn('[catalogos-auth] JWT inválido o expirado:', err.message);
       }
     }
   }
+
+  const role = String(
+    user?.user_role ||
+    user?.rol ||
+    user?.role ||
+    ''
+  ).toLowerCase();
+
+  if (user && (user.es_alcance_global === true || ['superadmin', 'admin'].includes(role))) {
+    return next();
+  }
+
+  return apiKeyAuth(req, res, next);
+}
+
 
   const role = String(
     user?.user_role ||
