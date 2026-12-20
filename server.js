@@ -725,8 +725,8 @@ app.post('/api/login', async (req, res) => {
         cr.codigo AS rol_codigo,
         cr.nombre AS rol_nombre
       FROM public.usuarios_administrativos ua
-      LEFT JOIN public.catalogo_roles cr
-        ON cr.codigo = ua.rol_id::text
+      LEFT JOIN public.roles_administrativos ra
+      ON ra.rol_id = ua.rol_id
       WHERE ua.estatus = 'activo'
         AND (
           (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id = $1)
