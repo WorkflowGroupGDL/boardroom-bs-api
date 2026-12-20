@@ -779,106 +779,39 @@ function createPersonasRouter(pool) {
   });
 
   router.get('/', async (req, res) => {
-    const {
-      rol = '',
-      tiene_rol = '',
-      excluir_rol = '',
-      excluir_plan_id = '',
-      q = '',
-      estatus = '',
-      limit = '',
-      offset = ''
-    } = req.query || {};
+    const { rol = '', q = '', estatus = '' } = req.query || {};
     const condiciones = [];
     const valores = [];
-    
+
+    // Opcional: si hay personas con franquicia_id NULL y estás probando como admin,
+    // revisa si este bloque te está ocultando registros.
     if (esTenantRestringido(req)) {
       valores.push(req.tenant.franquicia_id);
       condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
     }
-    
-    const rolesSolicitados = String(rol || '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
 
-    if (rolesSolicitados.length) {
-      const partesRol = [];
-
-      for (const r of rolesSolicitados) {
-        if (r === 'prospecto') {
-          partesRol.push(`(
-            (a.alumno_id IS NULL AND d.docente_id IS NULL)
-            OR COALESCE(NULLIF(LOWER(TRIM(p.rol_principal)), ''), 'prospecto') = 'prospecto'
-          )`);
-        } else if (r === 'alumno' || r === 'alumnos') {
-          partesRol.push(`(
-            a.alumno_id IS NOT NULL
-            OR LOWER(COALESCE(p.rol_principal, '')) LIKE '%alumno%'
-            OR EXISTS (
-              SELECT 1 FROM public.persona_roles pr
-              WHERE pr.persona_id = p.persona_id
-                AND pr.activo = TRUE
-                AND LOWER(pr.rol) LIKE '%alumno%'
-            )
-          )`);
-        } else if (r === 'alumno_' || r === 'alumno_*' || r === 'contains:alumno_') {
-          partesRol.push(`(
-            LOWER(COALESCE(p.rol_principal, '')) LIKE '%alumno\\_%' ESCAPE '\\'
-            OR EXISTS (
-              SELECT 1 FROM public.persona_roles pr
-              WHERE pr.persona_id = p.persona_id
-                AND pr.activo = TRUE
-                AND LOWER(pr.rol) LIKE '%alumno\\_%' ESCAPE '\\'
-            )
-          )`);
-        } else if (r === 'docente' || r === 'docentes') {
-          partesRol.push(`(
-            d.docente_id IS NOT NULL
-            OR LOWER(COALESCE(p.rol_principal, '')) LIKE '%docente%'
-            OR EXISTS (
-              SELECT 1 FROM public.persona_roles pr
-              WHERE pr.persona_id = p.persona_id
-                AND pr.activo = TRUE
-                AND LOWER(pr.rol) LIKE '%docente%'
-            )
-          )`);
-        } else {
-          valores.push(`%${r}%`);
-          const idx = valores.length;
-          partesRol.push(`(
-            LOWER(COALESCE(p.rol_principal, '')) LIKE $${idx}
-            OR EXISTS (
-              SELECT 1 FROM public.persona_roles pr
-              WHERE pr.persona_id = p.persona_id
-                AND pr.activo = TRUE
-                AND LOWER(pr.rol) LIKE $${idx}
-            )
-          )`);
-        }
+    // Solo filtrar si realmente mandaron un rol específico (y NO 'todos' ni 'all')
+    const rolFiltro = String(rol || '').trim().toLowerCase();
+    if (rolFiltro && !['todos', 'all'].includes(rolFiltro)) {
+      if (rolFiltro === 'prospecto') {
+        condiciones.push(`(
+          (a.alumno_id IS NULL AND d.docente_id IS NULL)
+          OR LOWER(COALESCE(p.rol_principal, 'prospecto')) = 'prospecto'
+        )`);
+      } else {
+        valores.push(`%${rolFiltro}%`);
+        const idx = valores.length;
+        condiciones.push(`(
+          LOWER(COALESCE(p.rol_principal, '')) LIKE $${idx}
+          OR ($${idx} LIKE '%alumno%' AND a.alumno_id IS NOT NULL)
+          OR ($${idx} LIKE '%docente%' AND d.docente_id IS NOT NULL)
+        )`);
       }
-
-      condiciones.push(`(${partesRol.join(' OR ')})`);
     }
 
-    
-    const rolExpr = `
-      COALESCE(
-        NULLIF(p.rol_principal, ''),
-        CASE
-          WHEN a.alumno_id IS NOT NULL AND d.docente_id IS NOT NULL THEN 'alumno_docente'
-          WHEN a.alumno_id IS NOT NULL THEN 'alumno'
-          WHEN d.docente_id IS NOT NULL THEN 'docente'
-          ELSE 'prospecto'
-        END
-      )
-    `;
-    // ... resto de tieneRolArr, excluirRolArr y excluirPlanId
-    
-
-
-    if (limpiarTexto(estatus, 40)) {
-      valores.push(limpiarTexto(estatus, 40));
+    const estatusLimpio = limpiarTexto(estatus, 40);
+    if (estatusLimpio) {
+      valores.push(estatusLimpio);
       const idx = valores.length;
       condiciones.push(`(
         COALESCE(a.estatus_general, '') = $${idx}
@@ -887,8 +820,9 @@ function createPersonasRouter(pool) {
       )`);
     }
 
-    if (limpiarTexto(q, 120)) {
-      valores.push(`%${limpiarTexto(q, 120)}%`);
+    const qLimpio = limpiarTexto(q, 120);
+    if (qLimpio) {
+      valores.push(`%${qLimpio}%`);
       const idx = valores.length;
       condiciones.push(`(
         COALESCE(p.nombre, '') ILIKE $${idx}
@@ -913,6 +847,7 @@ function createPersonasRouter(pool) {
     }
 
     const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    console.log('[GET /api/personas]', { query: req.query, where, valores });
 
     try {
       const { rows } = await pool.query(
@@ -973,6 +908,7 @@ function createPersonasRouter(pool) {
       return res.status(500).json({ ok: false, error: err.message });
     }
   });
+
 
   router.post('/', async (req, res) => {
     const body = req.body || {};
