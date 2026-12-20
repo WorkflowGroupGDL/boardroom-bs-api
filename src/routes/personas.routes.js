@@ -58,6 +58,15 @@ function generarMatricula(prefijo = 'BBS') {
   return `${prefijo}-${anio}-${rnd}`;
 }
 
+async function obtenerCatalogoRoles(client) {
+  const { rows } = await client.query(
+    `SELECT codigo, es_matriculable, es_alumno_base
+       FROM public.catalogo_roles
+      WHERE activo = true`
+  );
+  return new Map(rows.map((r) => [String(r.codigo).toLowerCase(), r]));
+}
+
 function generarNumeroEmpleado(prefijo = 'DOC') {
   const anio = new Date().getFullYear();
   const rnd = Math.floor(1000 + Math.random() * 9000);
@@ -2149,169 +2158,86 @@ function createPersonasRouter(pool) {
     }
   });
 
-  router.patch('/:personaId', async (req, res) => {
-    const { personaId } = req.params;
-    if (!esUuid(personaId)) {
-      return res.status(400).json({ ok: false, error: 'personaId inválido' });
-    }
-
-    const body = req.body || {};
-    const tipoPersonaCheck = body.tipo_persona !== undefined
-      ? normalizarTipoPersona(body.tipo_persona)
-      : { ok: true, value: null };
-    if (!tipoPersonaCheck.ok) {
-      return res.status(400).json({ ok: false, error: tipoPersonaCheck.error });
-    }
-
-    const rfcCheck = body.rfc !== undefined
-      ? validarRFC(body.rfc, tipoPersonaCheck.value)
-      : { ok: true, value: null };
-    if (!rfcCheck.ok) {
-      return res.status(400).json({ ok: false, error: rfcCheck.error });
-    }
-
+  router.patch('/api/personas/:id', async (req, res) => {
+    const personaId = req.params.id;
     const client = await pool.connect();
-
+  
     try {
       await client.query('BEGIN');
-
-      const actualRes = await client.query(
-        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
+  
+      const catalogo = await obtenerCatalogoRoles(client);
+      const body = req.body || {};
+      const updates = [];
+      const params = [];
+      let idx = 1;
+  
+      let nuevoRolNormalizado = null;
+      if (Object.prototype.hasOwnProperty.call(body, 'rol_principal')) {
+        nuevoRolNormalizado = String(body.rol_principal || '').trim().toLowerCase();
+        if (!nuevoRolNormalizado || !catalogo.has(nuevoRolNormalizado)) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ ok: false, error: 'Rol principal no válido en catálogo' });
+        }
+        updates.push(`rol_principal = $${idx++}`);
+        params.push(nuevoRolNormalizado);
+      }
+  
+      // Resto de campos permitidos de personas (ejemplo)
+      const camposPermitidos = [
+        'nombre', 'apellido_paterno', 'apellido_materno', 'email_personal',
+        'telefono_movil', 'curp', 'rfc', 'tipo_persona', 'empresa_actual',
+        'puesto_actual', 'pais_residencia', 'estado_residencia',
+        'ciudad_residencia', 'fuente_origen', 'utm_source', 'notas'
+      ];
+      for (const campo of camposPermitidos) {
+        if (Object.prototype.hasOwnProperty.call(body, campo)) {
+          updates.push(`${campo} = $${idx++}`);
+          params.push(body[campo]);
+        }
+      }
+  
+      if (!updates.length) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ ok: false, error: 'Sin campos para actualizar' });
+      }
+  
+      updates.push(`updated_at = NOW()`);
+      params.push(personaId);
+  
+      const { rows } = await client.query(
+        `UPDATE public.personas
+            SET ${updates.join(', ')}
+          WHERE persona_id = $${idx}::uuid
+          RETURNING *`,
+        params
       );
-      if (!actualRes.rows.length) {
+  
+      if (!rows.length) {
         await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
       }
-
-      const updP = await client.query(
-        `UPDATE public.personas
-         SET nombre = COALESCE($1, nombre),
-             apellido_paterno = COALESCE($2, apellido_paterno),
-             apellido_materno = COALESCE($3, apellido_materno),
-             email_personal = COALESCE($4, email_personal),
-             telefono_movil = COALESCE($5, telefono_movil),
-             curp = COALESCE($6, curp),
-             rfc = COALESCE($7, rfc),
-             tipo_persona = COALESCE($8, tipo_persona),
-             pais_residencia = COALESCE($9, pais_residencia),
-             estado_residencia = COALESCE($10, estado_residencia),
-             ciudad_residencia = COALESCE($11, ciudad_residencia),
-             fuente_origen = COALESCE($12, fuente_origen),
-             utm_source = COALESCE($13, utm_source),
-             rol_principal = COALESCE($14, rol_principal),
-             notas = COALESCE($15, notas),
-             updated_at = NOW()
-         WHERE persona_id = $16::uuid
-         RETURNING *`,
-        [
-          body.nombre !== undefined ? limpiarTexto(body.nombre, 120) : null,
-          body.apellido_paterno !== undefined ? limpiarTexto(body.apellido_paterno, 120) : null,
-          body.apellido_materno !== undefined ? limpiarTexto(body.apellido_materno, 120) : null,
-          body.email_personal !== undefined ? limpiarTexto(body.email_personal, 180)?.toLowerCase() || null : null,
-          body.telefono_movil !== undefined ? limpiarTexto(body.telefono_movil, 40) : null,
-          body.curp !== undefined ? limpiarTexto(body.curp, 25)?.toUpperCase() || null : null,
-          body.rfc !== undefined ? rfcCheck.value : null,
-          body.tipo_persona !== undefined ? tipoPersonaCheck.value : null,
-          body.pais_residencia !== undefined ? limpiarTexto(body.pais_residencia, 80) : null,
-          body.estado_residencia !== undefined ? limpiarTexto(body.estado_residencia, 100) : null,
-          body.ciudad_residencia !== undefined ? limpiarTexto(body.ciudad_residencia, 100) : null,
-          body.fuente_origen !== undefined ? limpiarTexto(body.fuente_origen, 80) : null,
-          body.utm_source !== undefined ? limpiarTexto(body.utm_source, 120) : null,
-          body.rol_principal !== undefined ? limpiarTexto(body.rol_principal, 60) : null,
-          body.notas !== undefined ? limpiarTexto(body.notas, 1000) : null,
-          String(personaId).trim()
-        ]
-      );
-
-      let alumno = null;
-      const aExist = await client.query(
-        `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
-        [String(personaId).trim()]
-      );
-      if (aExist.rows.length) {
-        const updA = await client.query(
-          `UPDATE public.alumnos
-           SET matricula = COALESCE($1, matricula),
-               grado_academico_previo = COALESCE($2, grado_academico_previo),
-               institucion_procedencia = COALESCE($3, institucion_procedencia),
-               empresa_actual = COALESCE($4, empresa_actual),
-               puesto_actual = COALESCE($5, puesto_actual),
-               estatus_general = COALESCE($6, estatus_general),
-               updated_at = NOW()
-           WHERE alumno_id = $7::uuid
-           RETURNING *`,
-          [
-            body.matricula !== undefined ? limpiarTexto(body.matricula, 40) : null,
-            body.grado_academico_previo !== undefined ? limpiarTexto(body.grado_academico_previo, 120) : null,
-            body.institucion_procedencia !== undefined ? limpiarTexto(body.institucion_procedencia, 180) : null,
-            body.empresa_actual !== undefined ? limpiarTexto(body.empresa_actual, 180) : null,
-            body.puesto_actual !== undefined ? limpiarTexto(body.puesto_actual, 160) : null,
-            body.estatus_alumno !== undefined || body.estatus_general !== undefined
-              ? limpiarTexto(body.estatus_alumno ?? body.estatus_general, 30)
-              : null,
-            aExist.rows[0].alumno_id
-          ]
+  
+      const syncRoles = body.sync_persona_roles !== false;
+      if (nuevoRolNormalizado && syncRoles) {
+        await client.query(
+          `INSERT INTO public.persona_roles (persona_id, rol, activo)
+           VALUES ($1::uuid, $2, true)
+           ON CONFLICT (persona_id, rol)
+           DO UPDATE SET activo = true`,
+          [personaId, nuevoRolNormalizado]
         );
-        alumno = updA.rows[0];
       }
-
-      let docente = null;
-      const dExist = await client.query(
-        `SELECT * FROM public.docentes WHERE persona_id = $1::uuid LIMIT 1`,
-        [String(personaId).trim()]
-      );
-      if (dExist.rows.length) {
-        const updD = await client.query(
-          `UPDATE public.docentes
-           SET numero_empleado = COALESCE($1, numero_empleado),
-               grado_academico = COALESCE($2, grado_academico),
-               especialidad = COALESCE($3, especialidad),
-               tipo_contratacion = COALESCE($4, tipo_contratacion),
-               estatus = COALESCE($5, estatus),
-               updated_at = NOW()
-           WHERE docente_id = $6::uuid
-           RETURNING *`,
-          [
-            body.numero_empleado !== undefined ? limpiarTexto(body.numero_empleado, 40) : null,
-            body.grado_academico !== undefined ? limpiarTexto(body.grado_academico, 120) : null,
-            body.especialidad !== undefined ? limpiarTexto(body.especialidad, 180) : null,
-            body.tipo_contratacion !== undefined ? limpiarTexto(body.tipo_contratacion, 60) : null,
-            body.estatus_docente !== undefined ? limpiarTexto(body.estatus_docente, 30) : null,
-            dExist.rows[0].docente_id
-          ]
-        );
-        docente = updD.rows[0];
-      }
-
-      await registrarBitacora(client, {
-        accion: 'actualizar_persona',
-        entidad: 'personas',
-        registroId: personaId,
-        usuarioActor: body.usuario_actor,
-        detalle: { campos: Object.keys(body) }
-      });
-
+  
       await client.query('COMMIT');
-
-      return res.json({
-        ok: true,
-        data: {
-          persona: updP.rows[0],
-          alumno,
-          docente
-        }
-      });
+      res.json({ ok: true, data: rows[0] });
     } catch (err) {
       await client.query('ROLLBACK');
-      if (err.code === '23505') {
-        return res.status(409).json({ ok: false, error: 'Conflicto de dato único al actualizar' });
-      }
-      return res.status(500).json({ ok: false, error: err.message });
+      res.status(500).json({ ok: false, error: err.message });
     } finally {
       client.release();
     }
   });
+  
 
   router.post('/:personaId/matricular', async (req, res) => {
     const { personaId } = req.params;

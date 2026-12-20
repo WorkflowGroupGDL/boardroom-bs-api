@@ -1,0 +1,13 @@
+router.get('/roles', async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden
+         FROM public.catalogo_roles
+        WHERE activo = true
+        ORDER BY orden ASC, nombre ASC`
+    );
+    res.json({ ok: true, data: rows });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});

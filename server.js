@@ -1232,6 +1232,9 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
+const catalogosRouter = require('./catalogos.routes');
+app.use('/api/catalogos', catalogosRouter);
+
 
 // REGLA DE ORO DE RENDER: Las rutas estáticas SIEMPRE van al final para evitar el error 405
 app.use(express.static(path.join(__dirname, 'public')));
