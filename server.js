@@ -711,42 +711,47 @@ app.post('/api/login', async (req, res) => {
     const contactId = String(contact.id);
 
     const adminQuery = `
-      SELECT
-        ua.usuario_id,
-        ua.persona_id,
-        ua.rol_id,
-        ua.nombre_usuario,
-        ua.email_acceso,
-        ua.nombre_mostrar,
-        ua.departamento,
-        ua.estatus,
-        ua.franquicia_id,
-        COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
-        cr.codigo AS rol_codigo,
-        cr.nombre AS rol_nombre
-      FROM public.usuarios_administrativos ua
-      LEFT JOIN public.roles_administrativos ra
+    SELECT
+      ua.usuario_id,
+      ua.persona_id,
+      ua.rol_id,
+      ua.nombre_usuario,
+      ua.email_acceso,
+      ua.nombre_mostrar,
+      ua.departamento,
+      ua.estatus,
+      ua.franquicia_id,
+      COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
+      ra.clave_rol AS rol_codigo,
+      ra.nombre_rol AS rol_nombre
+    FROM public.usuarios_administrativos ua
+    LEFT JOIN public.roles_administrativos ra
       ON ra.rol_id = ua.rol_id
-      WHERE ua.estatus = 'activo'
-        AND (
-          (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id = $1)
-          OR LOWER(TRIM(ua.email_acceso)) = $2
-        )
-      ORDER BY CASE WHEN ua.hubspot_contact_id = $1 THEN 0 ELSE 1 END
-      LIMIT 1
-    `;
+    WHERE ua.estatus = 'activo'
+      AND (
+        (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
+        OR LOWER(TRIM(ua.email_acceso)) = $2
+      )
+    ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
+    LIMIT 1
+  `;
 
-    let adminRow = null;
-    try {
-      const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
-      adminRow = rows[0] || null;
-    } catch (dbErr) {
-      console.error('Error consultando usuarios_administrativos en login:', dbErr.message);
-      return res.status(500).json({
-        success: false,
-        message: 'Error interno al verificar permisos administrativos.',
-      });
-    }
+
+  let adminRow = null;
+  try {
+    const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
+    adminRow = rows[0] || null;
+  } catch (dbErr) {
+    console.error('Error consultando usuarios_administrativos en login:', {
+      code: dbErr.code,
+      message: dbErr.message,
+      detail: dbErr.detail,
+    });
+    return res.status(500).json({
+      success: false,
+      message: 'Error interno al verificar permisos administrativos.',
+    });
+  }
 
     const isStaff = Boolean(adminRow);
     const esAlcanceGlobal = Boolean(adminRow?.es_alcance_global);
