@@ -748,7 +748,6 @@ app.post('/api/login', async (req, res) => {
         code: dbErr.code,
         message: dbErr.message,
         detail: dbErr.detail,
-        rol: rol_nombre,
       });
       return res.status(500).json({
         success: false,
