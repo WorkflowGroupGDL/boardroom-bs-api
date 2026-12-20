@@ -8,7 +8,7 @@ const {
 } = require('../services/alianzaCodigos.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const ROLES_MATRICULABLES = new Set(['prospecto', 'aspirante', 'alumno']);
+const ROLES_MATRICULABLES = new Set(['prospecto', 'aspirante', 'alumno', 'docente', 'administrativo', 'trabajador', 'asistente']);
 
 
 function esUuid(val) {
