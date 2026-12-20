@@ -571,7 +571,8 @@ function createPersonasRouter(pool) {
 
       const persona = pRes.rows[0];
       const rolPersona = String(persona.rol_principal || 'prospecto').trim().toLowerCase();
-      const esMatriculable = ROLES_MATRICULABLES.has(rolPersona) || rolPersona.startsWith('alumno_');
+      const esMatriculable =
+        ROLES_MATRICULABLES.has(rolPersona) || rolPersona.startsWith('alumno_');
 
       if (!esMatriculable) {
         await client.query('ROLLBACK');
