@@ -1384,61 +1384,45 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
-const catalogosRouter = require('./src/catalogos/routes');
 
+const catalogosRouter = require('./src/catalogos/routes');
 app.set('pool', pool);
 
-function authCatalogosEscritura(req, res, next) {
-  const authHeader = String(req.headers.authorization || '');
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-
-  let decoded = req.user || null;
-  if (match) {
-    try {
-      const verified = jwt.verify(match[1].trim(), JWT_SECRET);
-      if (verified && typeof verified === 'object') {
-        decoded = verified;
-        req.user = verified;
-      }
-    } catch (err) {
-      return res.status(401).json({
-        ok: false,
-        error: `JWT inválido o expirado: ${err.message}`,
-      });
-    }
+// Lectura pública / compartida de catálogos
+app.use('/api/catalogos', (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    return res.status(405).json({
+      ok: false,
+      error: 'Usa /api/admin/catalogos para operaciones de escritura.',
+    });
   }
+  return catalogosRouter(req, res, next);
+});
 
-  const role = String(
-    decoded?.user_role ||
-    decoded?.rol ||
-    decoded?.role ||
-    ''
-  ).toLowerCase();
+// Escritura autenticada por JWT (sin fallback a x-api-key)
+function requireCatalogosAdmin(req, res, next) {
+  const user = req.user || {};
+  const role = String(user.user_role || user.rol || user.role || '').toLowerCase();
+  const autorizado =
+    user.es_alcance_global === true ||
+    ['superadmin', 'admin', 'matriz', 'direccion_general'].includes(role);
 
-  const esAdminJwt =
-    Boolean(decoded) &&
-    (decoded.purpose === 'session' || !decoded.purpose) &&
-    (decoded.es_alcance_global === true || ['superadmin', 'admin'].includes(role));
-
-  if (esAdminJwt) {
-    return next();
+  if (!autorizado) {
+    return res.status(403).json({
+      ok: false,
+      error: 'Acceso denegado: se requiere rol Admin/SuperAdmin o alcance global.',
+    });
   }
-
-  return apiKeyAuth(req, res, next);
+  return next();
 }
 
-
 app.use(
-  '/api/catalogos',
-  (req, res, next) => {
-    console.log('[catalogos-hit]', req.method, req.originalUrl);
-    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-      return next();
-    }
-    return authCatalogosEscritura(req, res, next);
-  },
+  '/api/admin/catalogos',
+  verifySession,
+  requireCatalogosAdmin,
   catalogosRouter
 );
+
 
 app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
