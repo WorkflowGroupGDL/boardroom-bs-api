@@ -1233,7 +1233,7 @@ const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool)
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
 app.set('pool', pool);
-const catalogosRouter = require('./catalogos.routes');
+const catalogosRouter = require('./src/catalogos/routes');
 app.use('/api/catalogos', catalogosRouter);
 
 
