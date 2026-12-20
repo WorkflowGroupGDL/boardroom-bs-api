@@ -854,6 +854,57 @@ app.get('/api/profile', verifySession, async (req, res) => {
     const contactData = await getContactResponse.json();
     const props = contactData.properties || {};
 
+    let adminState = {
+      is_staff: Boolean(req.user.is_staff),
+      usuario_id: req.user.usuario_id || null,
+      persona_id: req.user.persona_id || null,
+      rol_id: req.user.rol_id ?? null,
+      franquicia_id: req.user.franquicia_id || null,
+      es_alcance_global: Boolean(req.user.es_alcance_global),
+      user_role: req.user.user_role || props.user_role || '',
+    };
+
+    if (!adminState.usuario_id) {
+      const cleanEmail = String(props.email || req.user.email || '').trim().toLowerCase();
+      const { rows } = await pool.query(
+        `SELECT
+           ua.usuario_id,
+           ua.persona_id,
+           ua.rol_id,
+           ua.franquicia_id,
+           COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
+           ra.clave_rol AS rol_codigo,
+           ra.nombre_rol AS rol_nombre
+         FROM public.usuarios_administrativos ua
+         LEFT JOIN public.roles_administrativos ra
+           ON ra.rol_id = ua.rol_id
+         WHERE LOWER(TRIM(ua.estatus)) = 'activo'
+           AND (
+             (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
+             OR LOWER(TRIM(ua.email_acceso)) = $2
+           )
+         ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
+         LIMIT 1`,
+        [String(contactData.id), cleanEmail]
+      );
+
+      if (rows[0]) {
+        const row = rows[0];
+        const esGlobal = Boolean(row.es_alcance_global);
+        adminState = {
+          is_staff: true,
+          usuario_id: row.usuario_id,
+          persona_id: row.persona_id,
+          rol_id: row.rol_id ?? null,
+          franquicia_id: esGlobal ? null : (row.franquicia_id || null),
+          es_alcance_global: esGlobal,
+          user_role: row.rol_codigo || row.rol_nombre || adminState.user_role,
+        };
+      }
+    }
+
+    const franquiciaFinal = adminState.es_alcance_global ? null : adminState.franquicia_id;
+
     return res.status(200).json({
       success: true,
       user: {
@@ -867,13 +918,13 @@ app.get('/api/profile', verifySession, async (req, res) => {
         empresa: props.empresa || props.company || '',
         field_of_study: props.field_of_study || '',
         military_status: props.military_status || '',
-        user_role: req.user.user_role || props.user_role || '',
-        is_staff: Boolean(req.user.is_staff),
-        usuario_id: req.user.usuario_id || null,
-        persona_id: req.user.persona_id || null,
-        rol_id: req.user.rol_id ?? null,
-        franquicia_id: req.user.es_alcance_global ? null : (req.user.franquicia_id || null),
-        es_alcance_global: Boolean(req.user.es_alcance_global),
+        user_role: adminState.user_role,
+        is_staff: adminState.is_staff,
+        usuario_id: adminState.usuario_id,
+        persona_id: adminState.persona_id,
+        rol_id: adminState.rol_id,
+        franquicia_id: franquiciaFinal,
+        es_alcance_global: adminState.es_alcance_global,
       },
     });
   } catch (error) {
@@ -887,6 +938,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
     });
   }
 });
+
 
 // --- EMPRESAS ---
 app.post('/api/companies', async (req, res) => {
