@@ -738,20 +738,23 @@ app.post('/api/login', async (req, res) => {
 
 
   let adminRow = null;
-  try {
-    const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
-    adminRow = rows[0] || null;
-  } catch (dbErr) {
-    console.error('Error consultando usuarios_administrativos en login:', {
-      code: dbErr.code,
-      message: dbErr.message,
-      detail: dbErr.detail,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Error interno al verificar permisos administrativos.',
-    });
-  }
+    try {
+      const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
+      adminRow = rows[0] || null;
+    } catch (dbErr) {
+      console.error('Error consultando usuarios_administrativos en login:', {
+        email: cleanEmail,
+        contactId,
+        code: dbErr.code,
+        message: dbErr.message,
+        detail: dbErr.detail,
+        rol: rol_nombre,
+      });
+      return res.status(500).json({
+        success: false,
+        message: 'Error interno al verificar permisos administrativos.',
+      });
+    }
 
     const isStaff = Boolean(adminRow);
     const esAlcanceGlobal = Boolean(adminRow?.es_alcance_global);
