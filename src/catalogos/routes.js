@@ -2,15 +2,7 @@ const express = require('express');
 const router = express.Router();
 
 function getPool(req) {
-  return req.app.get('pool');
-}
-
-let fallbackPool = null;
-try {
-  const db = require('../../db');
-  fallbackPool = db.pool || db;
-} catch (_) {
-  fallbackPool = null;
+  return req?.app?.get ? req.app.get('pool') : null;
 }
 
 const TABLAS_CATALOGO = {
@@ -63,7 +55,11 @@ function normalizarCodigo(raw) {
 }
 
 function esErrorTablaInexistente(err) {
-  return err && err.code === '42P01';
+  return Boolean(err && err.code === '42P01');
+}
+
+function parseBooleanQuery(val) {
+  return val === '1' || val === 'true' || val === 'all';
 }
 
 // Resumen de catálogos disponibles
@@ -81,38 +77,40 @@ router.get('/', (_req, res) => {
   });
 });
 
-function getPool(req) {
-    return req.app.get('pool') || fallbackPool;
-  }
-
 // Roles (PostgreSQL)
 router.get('/roles', async (req, res) => {
-    try {
-      const pool = getPool(req);
-      if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
-  
-      const incluirInactivos = req.query.incluir_inactivos === '1' || req.query.all === '1';
-      const sql = incluirInactivos
-        ? `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
-           FROM public.catalogo_roles
-           ORDER BY orden ASC, nombre ASC`
-        : `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
-           FROM public.catalogo_roles
-           WHERE activo = TRUE
-           ORDER BY orden ASC, nombre ASC`;
-  
-      const { rows } = await pool.query(sql);
-      return res.json({ ok: true, data: rows });
-    } catch (err) {
-      console.error('[GET /api/catalogos/roles]', err);
-      return res.status(500).json({ ok: false, error: 'Error al consultar catálogo de roles' });
+  const incluirInactivos =
+    parseBooleanQuery(req.query.incluir_inactivos) || parseBooleanQuery(req.query.all);
+
+  try {
+    const pool = getPool(req);
+    if (!pool) {
+      return res.status(500).json({ ok: false, error: 'Pool no disponible' });
     }
-  });
+
+    const sql = incluirInactivos
+      ? `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
+         FROM public.catalogo_roles
+         ORDER BY orden ASC, nombre ASC`
+      : `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
+         FROM public.catalogo_roles
+         WHERE activo = TRUE
+         ORDER BY orden ASC, nombre ASC`;
+
+    const { rows } = await pool.query(sql);
+    return res.json({ ok: true, data: rows });
+  } catch (err) {
+    console.error('[GET /api/catalogos/roles]', err);
+    return res.status(500).json({ ok: false, error: 'Error al consultar catálogo de roles' });
+  }
+});
 
 router.post('/roles', async (req, res) => {
   try {
     const pool = getPool(req);
-    if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    if (!pool) {
+      return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    }
 
     const codigo = normalizarCodigo(req.body?.codigo);
     const nombre = String(req.body?.nombre || '').trim();
@@ -147,12 +145,18 @@ router.post('/roles', async (req, res) => {
   }
 });
 
-router.patch('/roles/:codigo', async (req, res) => {
+async function actualizarRolHandler(req, res) {
   try {
     const pool = getPool(req);
-    if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    if (!pool) {
+      return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    }
 
     const codigo = normalizarCodigo(req.params.codigo);
+    if (!codigo) {
+      return res.status(400).json({ ok: false, error: 'codigo inválido' });
+    }
+
     const { rows: currentRows } = await pool.query(
       `SELECT codigo, nombre, es_matriculable, es_alumno_base, orden, activo
        FROM public.catalogo_roles
@@ -194,10 +198,13 @@ router.patch('/roles/:codigo', async (req, res) => {
 
     return res.json({ ok: true, data: rows[0] });
   } catch (err) {
-    console.error('[PATCH /api/catalogos/roles/:codigo]', err);
+    console.error('[PATCH/PUT /api/catalogos/roles/:codigo]', err);
     return res.status(500).json({ ok: false, error: 'Error al actualizar rol' });
   }
-});
+}
+
+router.patch('/roles/:codigo', actualizarRolHandler);
+router.put('/roles/:codigo', actualizarRolHandler);
 
 // Catálogos operativos (PostgreSQL con fallback estático si la tabla aún no existe)
 router.get('/:clave', async (req, res) => {
@@ -208,7 +215,8 @@ router.get('/:clave', async (req, res) => {
   }
 
   const q = String(req.query.q || '').trim().toLowerCase();
-  const incluirInactivos = req.query.incluir_inactivos === '1' || req.query.all === '1';
+  const incluirInactivos =
+    parseBooleanQuery(req.query.incluir_inactivos) || parseBooleanQuery(req.query.all);
 
   try {
     const pool = getPool(req);
@@ -233,7 +241,7 @@ router.get('/:clave', async (req, res) => {
     const { rows } = await pool.query(sql, params);
     return res.json({ ok: true, source: 'db', data: rows });
   } catch (err) {
-    if (esErrorTablaInexistente(err)) {
+    if (esErrorTablaInexistente(err) || err?.message === 'Pool no disponible') {
       const base = CATALOGOS_ESTATICOS[clave] || [];
       const data = base.filter((item) => {
         if (!incluirInactivos && item.activo === false) return false;
@@ -256,7 +264,9 @@ router.post('/:clave', async (req, res) => {
 
   try {
     const pool = getPool(req);
-    if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    if (!pool) {
+      return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    }
 
     const codigo = normalizarCodigo(req.body?.codigo);
     const nombre = String(req.body?.nombre || '').trim();
@@ -292,7 +302,7 @@ router.post('/:clave', async (req, res) => {
   }
 });
 
-router.patch('/:clave/:codigo', async (req, res) => {
+async function actualizarElementoHandler(req, res) {
   const clave = String(req.params.clave || '').trim().toLowerCase();
   const tabla = TABLAS_CATALOGO[clave];
   if (!tabla) {
@@ -301,9 +311,15 @@ router.patch('/:clave/:codigo', async (req, res) => {
 
   try {
     const pool = getPool(req);
-    if (!pool) return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    if (!pool) {
+      return res.status(500).json({ ok: false, error: 'Pool no disponible' });
+    }
 
     const codigo = normalizarCodigo(req.params.codigo);
+    if (!codigo) {
+      return res.status(400).json({ ok: false, error: 'codigo inválido' });
+    }
+
     const { rows: currentRows } = await pool.query(
       `SELECT codigo, nombre, orden, activo FROM ${tabla} WHERE codigo = $1`,
       [codigo]
@@ -339,9 +355,12 @@ router.patch('/:clave/:codigo', async (req, res) => {
         error: `La tabla ${tabla} aún no existe; ejecuta el SQL del Paso 1.`,
       });
     }
-    console.error(`[PATCH /api/catalogos/${clave}/${req.params.codigo}]`, err);
+    console.error(`[PATCH/PUT /api/catalogos/${clave}/${req.params.codigo}]`, err);
     return res.status(500).json({ ok: false, error: 'Error al actualizar elemento' });
   }
-});
+}
+
+router.patch('/:clave/:codigo', actualizarElementoHandler);
+router.put('/:clave/:codigo', actualizarElementoHandler);
 
 module.exports = router;
