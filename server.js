@@ -1384,23 +1384,44 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
-app.set('pool', pool);
+const jwt = require('jsonwebtoken');
 const catalogosRouter = require('./src/catalogos/routes');
 
+app.set('pool', pool);
+
 function authCatalogosEscritura(req, res, next) {
+  // 1. Si ya viene req.user de un middleware previo
+  let user = req.user || null;
+
+  // 2. Si req.user aún no está poblado, decodifica el Bearer JWT aquí mismo
+  if (!user) {
+    const authHeader = String(req.headers.authorization || '');
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match) {
+      try {
+        const secret = process.env.JWT_SECRET || process.env.SESSION_SECRET;
+        if (secret) {
+          user = jwt.verify(match[1], secret);
+          req.user = user;
+        }
+      } catch (err) {
+        console.warn('[catalogos-auth] JWT inválido o expirado:', err.message);
+      }
+    }
+  }
+
   const role = String(
-    req.user?.user_role ||
-    req.user?.rol ||
-    req.user?.role ||
+    user?.user_role ||
+    user?.rol ||
+    user?.role ||
     ''
   ).toLowerCase();
 
-  // Si ya viene autenticado por JWT como admin/superadmin, pasa sin exigir x-api-key
-  if (req.user && ['superadmin', 'admin'].includes(role)) {
+  if (user && ['superadmin', 'admin'].includes(role)) {
     return next();
   }
 
-  // En cualquier otro caso, exigir x-api-key válida
+  // 3. Si no hay JWT válido de admin/superadmin, exigir x-api-key
   return apiKeyAuth(req, res, next);
 }
 
