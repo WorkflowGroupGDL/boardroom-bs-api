@@ -1389,41 +1389,44 @@ const catalogosRouter = require('./src/catalogos/routes');
 app.set('pool', pool);
 
 function authCatalogosEscritura(req, res, next) {
-  let user = req.user || null;
+  const authHeader = String(req.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
 
-  if (!user) {
-    const authHeader = String(req.headers.authorization || '');
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (match) {
-      try {
-        const decoded = jwt.verify(match[1].trim(), JWT_SECRET);
-        if (
-          decoded &&
-          typeof decoded === 'object' &&
-          (!decoded.purpose || decoded.purpose === 'session')
-        ) {
-          user = decoded;
-          req.user = decoded;
-        }
-      } catch (err) {
-        console.warn('[catalogos-auth] JWT inválido o expirado:', err.message);
+  let decoded = req.user || null;
+  if (match) {
+    try {
+      const verified = jwt.verify(match[1].trim(), JWT_SECRET);
+      if (verified && typeof verified === 'object') {
+        decoded = verified;
+        req.user = verified;
       }
+    } catch (err) {
+      return res.status(401).json({
+        ok: false,
+        error: `JWT inválido o expirado: ${err.message}`,
+      });
     }
   }
 
   const role = String(
-    user?.user_role ||
-    user?.rol ||
-    user?.role ||
+    decoded?.user_role ||
+    decoded?.rol ||
+    decoded?.role ||
     ''
   ).toLowerCase();
 
-  if (user && (user.es_alcance_global === true || ['superadmin', 'admin'].includes(role))) {
+  const esAdminJwt =
+    Boolean(decoded) &&
+    (decoded.purpose === 'session' || !decoded.purpose) &&
+    (decoded.es_alcance_global === true || ['superadmin', 'admin'].includes(role));
+
+  if (esAdminJwt) {
     return next();
   }
 
   return apiKeyAuth(req, res, next);
 }
+
 
 app.use(
   '/api/catalogos',
