@@ -2,7 +2,14 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'matriz', 'direccion_general']);
+const ADMIN_ROLES = new Set([
+  'admin',
+  'superadmin',
+  'matriz',
+  'direccion_general',
+  'usuario_global',
+  'global_admin',
+]);
 
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
@@ -64,13 +71,32 @@ function normalizarScopes(scopesRaw) {
   return [];
 }
 
+function verificarJwtSesion(req, jwtSecret) {
+  if (req.user && typeof req.user === 'object') {
+    return req.user;
+  }
+  const bearerToken = extraerBearerToken(req);
+  if (!bearerToken) return null;
+
+  try {
+    const decoded = jwt.verify(bearerToken, jwtSecret);
+    if (decoded && typeof decoded === 'object' && decoded.purpose === 'session') {
+      req.user = decoded;
+      return decoded;
+    }
+  } catch {
+    // JWT inválido o expirado
+  }
+  return null;
+}
+
 function createTenantAuthMiddleware(pool, options = {}) {
   const {
     allowUnauthenticated = true,
     adminHeaderName = 'x-admin-token',
     adminEnvVar = 'ADMIN_API_TOKEN',
     masterKeyEnvVar = 'API_KEY',
-    allowMasterKeyFallback = true,
+    allowMasterKeyFallback = false,
     jwtSecret = process.env.JWT_SECRET || 'boardroom_secret_key_2026',
   } = options;
 
@@ -78,9 +104,70 @@ function createTenantAuthMiddleware(pool, options = {}) {
     req.tenant = null;
     req.tenantAuthMode = 'anonymous';
 
-    const rawApiKey = extraerApiKey(req);
+    // 0. Token administrativo por cabecera
+    const adminTokenEnv = String(process.env[adminEnvVar] || '').trim();
+    const adminTokenReq = String(req.headers[adminHeaderName] || '').trim();
+    if (adminTokenEnv && adminTokenReq && adminTokenReq === adminTokenEnv) {
+      req.tenant = {
+        franquicia_id: null,
+        nombre: 'Boardroom Matriz',
+        slug: 'matriz',
+        codigo_referido: null,
+        estatus: 'activa',
+        scopes: ['*'],
+        metadata: {},
+      };
+      req.tenantAuthMode = 'admin';
+      return next();
+    }
 
-    // 1. API Key de franquicia en public.franquicia_api_keys
+    // 1. Sesión JWT (prioritaria sobre API Key de franquicia para usuarios autenticados)
+    const sessionUser = verificarJwtSesion(req, jwtSecret);
+    if (sessionUser) {
+      const rol = String(sessionUser.rol || sessionUser.role || sessionUser.user_role || '')
+        .trim()
+        .toLowerCase();
+      const userFranquiciaId = esUuid(sessionUser.franquicia_id)
+        ? sessionUser.franquicia_id
+        : null;
+      const esGlobal = Boolean(sessionUser.es_alcance_global);
+      const esStaff = Boolean(sessionUser.is_staff);
+
+      if (esGlobal || ADMIN_ROLES.has(rol)) {
+        req.tenant = {
+          franquicia_id: userFranquiciaId,
+          nombre: 'Boardroom Matriz',
+          slug: 'matriz',
+          codigo_referido: null,
+          estatus: 'activa',
+          scopes: ['*'],
+          metadata: { es_alcance_global: true },
+        };
+        req.tenantAuthMode = 'session_admin';
+        return next();
+      }
+
+      if (esStaff && userFranquiciaId) {
+        req.tenant = {
+          franquicia_id: userFranquiciaId,
+          scopes: normalizarScopes(sessionUser.scopes),
+        };
+        req.tenantAuthMode = 'session_tenant';
+        return next();
+      }
+
+      if (userFranquiciaId) {
+        req.tenant = {
+          franquicia_id: userFranquiciaId,
+          scopes: normalizarScopes(sessionUser.scopes),
+        };
+        req.tenantAuthMode = 'session_tenant';
+        return next();
+      }
+    }
+
+    // 2. API Key de franquicia en public.franquicia_api_keys
+    const rawApiKey = extraerApiKey(req);
     if (rawApiKey) {
       try {
         const keyHash = hashApiKey(rawApiKey);
@@ -159,68 +246,6 @@ function createTenantAuthMiddleware(pool, options = {}) {
           ok: false,
           error: 'Error verificando credenciales de franquicia',
         });
-      }
-    }
-
-    // 2. Token administrativo por cabecera
-    const adminTokenEnv = String(process.env[adminEnvVar] || '').trim();
-    const adminTokenReq = String(req.headers[adminHeaderName] || '').trim();
-    if (adminTokenEnv && adminTokenReq && adminTokenReq === adminTokenEnv) {
-      req.tenant = {
-        franquicia_id: null,
-        nombre: 'Boardroom Matriz',
-        slug: 'matriz',
-        codigo_referido: null,
-        estatus: 'activa',
-        scopes: ['*'],
-        metadata: {},
-      };
-      req.tenantAuthMode = 'admin';
-      return next();
-    }
-
-    // 3. Sesión JWT (si req.user no fue poblado antes, intenta verificar Bearer JWT)
-    if (!req.user) {
-      const bearerToken = extraerBearerToken(req);
-      if (bearerToken) {
-        try {
-          const decoded = jwt.verify(bearerToken, jwtSecret);
-          if (decoded && typeof decoded === 'object' && decoded.purpose === 'session') {
-            req.user = decoded;
-          }
-        } catch {
-          // JWT inválido o expirado: se mantiene como anónimo para rutas públicas
-        }
-      }
-    }
-
-    if (req.user && typeof req.user === 'object') {
-      const rol = String(req.user.rol || req.user.role || req.user.user_role || '')
-        .trim()
-        .toLowerCase();
-      const userFranquiciaId = esUuid(req.user.franquicia_id) ? req.user.franquicia_id : null;
-
-      if (ADMIN_ROLES.has(rol)) {
-        req.tenant = {
-          franquicia_id: userFranquiciaId,
-          nombre: 'Boardroom Matriz',
-          slug: 'matriz',
-          codigo_referido: null,
-          estatus: 'activa',
-          scopes: ['*'],
-          metadata: {},
-        };
-        req.tenantAuthMode = 'session_admin';
-        return next();
-      }
-
-      if (userFranquiciaId) {
-        req.tenant = {
-          franquicia_id: userFranquiciaId,
-          scopes: normalizarScopes(req.user.scopes),
-        };
-        req.tenantAuthMode = 'session_tenant';
-        return next();
       }
     }
 
