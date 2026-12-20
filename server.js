@@ -1397,7 +1397,11 @@ function authCatalogosEscritura(req, res, next) {
     if (match) {
       try {
         const decoded = jwt.verify(match[1].trim(), JWT_SECRET);
-        if (decoded && typeof decoded === 'object' && (!decoded.purpose || decoded.purpose === 'session')) {
+        if (
+          decoded &&
+          typeof decoded === 'object' &&
+          (!decoded.purpose || decoded.purpose === 'session')
+        ) {
           user = decoded;
           req.user = decoded;
         }
@@ -1415,21 +1419,6 @@ function authCatalogosEscritura(req, res, next) {
   ).toLowerCase();
 
   if (user && (user.es_alcance_global === true || ['superadmin', 'admin'].includes(role))) {
-    return next();
-  }
-
-  return apiKeyAuth(req, res, next);
-}
-
-
-  const role = String(
-    user?.user_role ||
-    user?.rol ||
-    user?.role ||
-    ''
-  ).toLowerCase();
-
-  if (user && ['superadmin', 'admin'].includes(role)) {
     return next();
   }
 
