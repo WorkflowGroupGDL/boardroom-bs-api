@@ -2158,7 +2158,7 @@ function createPersonasRouter(pool) {
     }
   });
 
-  router.patch('/api/personas/:id', async (req, res) => {
+  router.patch('/:id', async (req, res) => {
     const personaId = req.params.id;
     const client = await pool.connect();
   

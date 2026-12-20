@@ -1,11 +1,9 @@
 const express = require('express');
 const router = express.Router();
 
-// Ajusta esta ruta al archivo donde exportas tu Pool de PostgreSQL,
-// o usa req.app.get('pool') si lo guardaste con app.set('pool', pool).
 let pool;
 try {
-  const db = require('./db');
+  const db = require('../../db');
   pool = db.pool || db;
 } catch (_) {
   pool = null;
