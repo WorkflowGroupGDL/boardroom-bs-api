@@ -1386,6 +1386,24 @@ app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
 app.set('pool', pool);
 const catalogosRouter = require('./src/catalogos/routes');
+
+function authCatalogosEscritura(req, res, next) {
+  const role = String(
+    req.user?.user_role ||
+    req.user?.rol ||
+    req.user?.role ||
+    ''
+  ).toLowerCase();
+
+  // Si ya viene autenticado por JWT como admin/superadmin, pasa sin exigir x-api-key
+  if (req.user && ['superadmin', 'admin'].includes(role)) {
+    return next();
+  }
+
+  // En cualquier otro caso, exigir x-api-key válida
+  return apiKeyAuth(req, res, next);
+}
+
 app.use(
   '/api/catalogos',
   (req, res, next) => {
@@ -1393,10 +1411,11 @@ app.use(
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       return next();
     }
-    return apiKeyAuth(req, res, next);
+    return authCatalogosEscritura(req, res, next);
   },
   catalogosRouter
 );
+
 
 app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
