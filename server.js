@@ -1234,7 +1234,18 @@ app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
 app.set('pool', pool);
 const catalogosRouter = require('./src/catalogos/routes');
+
+// Lectura pública/operativa (si necesitas exigir apiKeyAuth también en GET, pásalo aquí)
 app.use('/api/catalogos', catalogosRouter);
+
+// Escrituras protegidas con x-api-key (evita 404 por falta de auth en mutaciones)
+const catalogosWriteRouter = require('./src/catalogos/routes');
+app.use('/api/catalogos', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  return apiKeyAuth(req, res, next);
+}, catalogosWriteRouter);
 
 
 
