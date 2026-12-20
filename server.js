@@ -1384,13 +1384,19 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
 
-app.use('/api/catalogos', (req, res, next) => {
-  console.log('[catalogos-hit]', req.method, req.originalUrl);
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-    return next();
-  }
-  return apiKeyAuth(req, res, next);
-}, catalogosRouter);
+app.set('pool', pool);
+const catalogosRouter = require('./src/catalogos/routes');
+app.use(
+  '/api/catalogos',
+  (req, res, next) => {
+    console.log('[catalogos-hit]', req.method, req.originalUrl);
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      return next();
+    }
+    return apiKeyAuth(req, res, next);
+  },
+  catalogosRouter
+);
 
 app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
