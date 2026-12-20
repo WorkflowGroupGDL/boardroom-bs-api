@@ -8,6 +8,8 @@ const {
 } = require('../services/alianzaCodigos.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const ROLES_MATRICULABLES = new Set(['prospecto', 'aspirante', 'alumno']);
+
 
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
@@ -565,6 +567,18 @@ function createPersonasRouter(pool) {
       if (!pRes.rows.length) {
         await client.query('ROLLBACK');
         return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
+      }
+
+      const persona = pRes.rows[0];
+      const rolPersona = String(persona.rol_principal || 'prospecto').trim().toLowerCase();
+      const esMatriculable = ROLES_MATRICULABLES.has(rolPersona) || rolPersona.startsWith('alumno_');
+
+      if (!esMatriculable) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({
+          ok: false,
+          error: 'El rol de la persona no está autorizado para matricularse.'
+        });
       }
 
       if (planId) {
