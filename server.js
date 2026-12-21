@@ -5,6 +5,7 @@ const rateLimit = require('express-rate-limit');
 const hubspot = require('@hubspot/api-client');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
@@ -77,6 +78,10 @@ const publicAdmissionLimiter = rateLimit({
 });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
+if (!process.env.JWT_SECRET) {
+  console.warn('[seguridad] JWT_SECRET no definido en env; usando fallback temporal.');
+}
+
 const hubspotClient = new hubspot.Client({
   accessToken: process.env.HUBSPOT_ACCESS_TOKEN || process.env.HUBSPOT_TOKEN,
 });
@@ -89,6 +94,140 @@ function tryRequire(relPath) {
     return null;
   }
   return require(fullPath);
+}
+
+// =======================================================
+// HELPERS DE AISLAMIENTO MULTI-TENANT (ESTRICTO)
+// =======================================================
+function extractRequestedFranquiciaId(req) {
+  return (
+    req.body?.franquicia_id ??
+    req.query?.franquicia_id ??
+    req.params?.franquicia_id ??
+    req.header('x-franquicia-id') ??
+    req.header('x-tenant-id') ??
+    null
+  );
+}
+
+function auditCrossTenantAccess(req, targetFranquiciaId, actorId) {
+  pool
+    .query(
+      `INSERT INTO public.bitacora_auditoria_ce
+         (modulo, accion, entidad, registro_id, usuario_actor, detalle_json)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [
+        'tenant_isolation',
+        'cross_tenant_override',
+        'franquicias',
+        String(targetFranquiciaId || 'global'),
+        actorId ? String(actorId) : null,
+        JSON.stringify({
+          method: req.method,
+          path: req.originalUrl,
+        }),
+      ]
+    )
+    .catch(() => {});
+}
+
+function resolveTenantScopeFromRequest(req) {
+  const user = req.user || null;
+  const tenantCtx = req.tenant || null;
+
+  // 1) API key / tenant middleware ya resuelto
+  if (tenantCtx?.franquiciaId) {
+    return {
+      source: 'api_key',
+      global: false,
+      franquicia_id: String(tenantCtx.franquiciaId),
+      scopes: Array.isArray(tenantCtx.scopes) ? tenantCtx.scopes : [],
+      actorId: tenantCtx.actorId || null,
+    };
+  }
+
+  // 2) Usuario autenticado vía JWT / sesión
+  if (user?.is_staff) {
+    if (user.es_alcance_global === true) {
+      return {
+        source: 'session_global',
+        global: true,
+        franquicia_id: null,
+        scopes: ['*'],
+        actorId: user.usuario_id || user.contactId || null,
+      };
+    }
+    if (user.franquicia_id) {
+      return {
+        source: 'session_tenant',
+        global: false,
+        franquicia_id: String(user.franquicia_id),
+        scopes: ['*'],
+        actorId: user.usuario_id || user.contactId || null,
+      };
+    }
+  }
+
+  return null;
+}
+
+function enforceTenantIsolation(req, res, next) {
+  const baseScope = resolveTenantScopeFromRequest(req);
+  if (!baseScope) {
+    return res.status(403).json({
+      ok: false,
+      error: 'Contexto de franquicia no resuelto o sin permisos.',
+    });
+  }
+
+  const requestedTenantId = extractRequestedFranquiciaId(req);
+
+  if (requestedTenantId) {
+    const requestedStr = String(requestedTenantId).trim();
+
+    if (!baseScope.global) {
+      if (requestedStr !== baseScope.franquicia_id) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Acceso denegado: no puedes operar sobre otra franquicia.',
+        });
+      }
+    } else {
+      // Alcance global puede seleccionar explícitamente una franquicia objetivo
+      req.tenantScope = {
+        ...baseScope,
+        global: false,
+        franquicia_id: requestedStr,
+        crossTenantOverride: true,
+      };
+      auditCrossTenantAccess(req, requestedStr, baseScope.actorId);
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'franquicia_id')) {
+        req.body.franquicia_id = requestedStr;
+      }
+      return next();
+    }
+  }
+
+  // Nunca permitir que el cliente inyecte una franquicia ajena en body
+  if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'franquicia_id')) {
+    if (!baseScope.global) {
+      req.body.franquicia_id = baseScope.franquicia_id;
+    }
+  }
+
+  req.tenantScope = {
+    ...baseScope,
+    crossTenantOverride: false,
+  };
+  return next();
+}
+
+function requireAdminTenantScope(req, res, next) {
+  const user = req.user;
+  if (!user || !user.is_staff) {
+    return res.status(403).json({ ok: false, error: 'Acceso administrativo requerido' });
+  }
+  return enforceTenantIsolation(req, res, next);
 }
 
 // Healthcheck y wakeup
@@ -105,6 +244,30 @@ app.get('/api/wakeup', async (_req, res) => {
     res.status(503).json({ status: 'waking_up' });
   }
 });
+
+// =======================================================
+// MULTI TENANT SESSIONS & GUARDS (ANTES DE RUTAS /api)
+// =======================================================
+const tenantContextMiddleware = tryRequire('./src/middleware/tenantContext');
+const tenantGuardsMiddleware = tryRequire('./src/middleware/tenantGuards');
+const { createTenantAuthMiddleware } = require('./src/middleware/tenantAuth');
+const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
+
+if (typeof tenantContextMiddleware === 'function') {
+  app.use('/api', tenantContextMiddleware);
+}
+if (typeof tenantGuardsMiddleware === 'function') {
+  app.use('/api', tenantGuardsMiddleware);
+}
+if (typeof createTenantAuthMiddleware === 'function') {
+  app.use(
+    '/api',
+    createTenantAuthMiddleware(pool, {
+      allowUnauthenticated: true,
+      allowMasterKeyFallback: false,
+    })
+  );
+}
 
 // =======================================================
 // VALIDACIÓN DE UTM_SOURCE (ALIANZA TRANTIA X BBS)
@@ -711,33 +874,32 @@ app.post('/api/login', async (req, res) => {
     const contactId = String(contact.id);
 
     const adminQuery = `
-    SELECT
-      ua.usuario_id,
-      ua.persona_id,
-      ua.rol_id,
-      ua.nombre_usuario,
-      ua.email_acceso,
-      ua.nombre_mostrar,
-      ua.departamento,
-      ua.estatus,
-      ua.franquicia_id,
-      COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
-      ra.clave_rol AS rol_codigo,
-      ra.nombre_rol AS rol_nombre
-    FROM public.usuarios_administrativos ua
-    LEFT JOIN public.roles_administrativos ra
-      ON ra.rol_id = ua.rol_id
-    WHERE ua.estatus = 'activo'
-      AND (
-        (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
-        OR LOWER(TRIM(ua.email_acceso)) = $2
-      )
-    ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
-    LIMIT 1
-  `;
+      SELECT
+        ua.usuario_id,
+        ua.persona_id,
+        ua.rol_id,
+        ua.nombre_usuario,
+        ua.email_acceso,
+        ua.nombre_mostrar,
+        ua.departamento,
+        ua.estatus,
+        ua.franquicia_id,
+        COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
+        ra.clave_rol AS rol_codigo,
+        ra.nombre_rol AS rol_nombre
+      FROM public.usuarios_administrativos ua
+      LEFT JOIN public.roles_administrativos ra
+        ON ra.rol_id = ua.rol_id
+      WHERE ua.estatus = 'activo'
+        AND (
+          (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
+          OR LOWER(TRIM(ua.email_acceso)) = $2
+        )
+      ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
+      LIMIT 1
+    `;
 
-
-  let adminRow = null;
+    let adminRow = null;
     try {
       const { rows } = await pool.query(adminQuery, [contactId, cleanEmail]);
       adminRow = rows[0] || null;
@@ -939,9 +1101,8 @@ app.get('/api/profile', verifySession, async (req, res) => {
   }
 });
 
-
-// --- EMPRESAS ---
-app.post('/api/companies', async (req, res) => {
+// --- EMPRESAS (AISLADO POR SESIÓN ADMIN / FRanquicia) ---
+app.post('/api/companies', verifySession, requireAdminTenantScope, async (req, res) => {
   const { name, domain } = req.body || {};
 
   try {
@@ -949,7 +1110,11 @@ app.post('/api/companies', async (req, res) => {
       method: 'POST',
       path: '/crm/objects/2026-03/companies',
       body: {
-        properties: { name, domain },
+        properties: {
+          name,
+          domain,
+          ...(req.tenantScope?.franquicia_id && { franquicia_id: req.tenantScope.franquicia_id }),
+        },
         associations: [],
       },
     });
@@ -969,7 +1134,7 @@ app.post('/api/companies', async (req, res) => {
 });
 
 // --- NEGOCIOS (DEALS) ---
-app.post('/api/deals', async (req, res) => {
+app.post('/api/deals', verifySession, requireAdminTenantScope, async (req, res) => {
   const { dealname, amount, pipeline, dealstage, contactId } = req.body || {};
 
   try {
@@ -999,7 +1164,7 @@ app.post('/api/deals', async (req, res) => {
 });
 
 // --- TICKETS ---
-app.post('/api/tickets', async (req, res) => {
+app.post('/api/tickets', verifySession, requireAdminTenantScope, async (req, res) => {
   const { subject, content, hs_ticket_priority, contactId } = req.body || {};
 
   try {
@@ -1133,8 +1298,23 @@ app.get('/api/my-courses', verifySession, async (req, res) => {
 
 // --- WEBHOOKS: Recibir actualizaciones desde HubSpot ---
 app.post('/api/webhooks/hubspot', (req, res) => {
-  const events = Array.isArray(req.body) ? req.body : [];
+  const hubspotSecret = process.env.HUBSPOT_WEBHOOK_SECRET;
+  const signature = req.header('x-hubspot-signature-v3') || req.header('x-hubspot-signature');
 
+  if (hubspotSecret && signature) {
+    const rawBody = JSON.stringify(req.body || {});
+    const expected = crypto
+      .createHmac('sha256', hubspotSecret)
+      .update(rawBody)
+      .digest('hex');
+    const sigBuf = Buffer.from(signature, 'utf8');
+    const expBuf = Buffer.from(expected, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(401).send('INVALID_SIGNATURE');
+    }
+  }
+
+  const events = Array.isArray(req.body) ? req.body : [];
   events.forEach((event) => {
     console.log(`Evento de HubSpot recibido [${event.subscriptionType}]:`, event);
   });
@@ -1251,40 +1431,6 @@ app.get('/api/newsletters/rss', async (_req, res) => {
   }
 });
 
-// =======================================================
-// MULTI TENANT SESSIONS & GUARDS
-// =======================================================
-tryRequire('./src/middleware/tenantContext');
-tryRequire('./src/middleware/tenantGuards');
-const { createTenantAuthMiddleware } = require('./src/middleware/tenantAuth');
-const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
-
-if (typeof createTenantAuthMiddleware === 'function') {
-  app.use(
-    '/api',
-    createTenantAuthMiddleware(pool, {
-      allowUnauthenticated: true,
-      allowMasterKeyFallback: false,
-    })
-  );
-}
-
-function requireAdminTenantScope(req, res, next) {
-  const user = req.user;
-  if (!user || !user.is_staff) {
-    return res.status(403).json({ ok: false, error: 'Acceso administrativo requerido' });
-  }
-  if (user.es_alcance_global) {
-    req.tenantScope = { global: true, franquicia_id: null };
-    return next();
-  }
-  if (!user.franquicia_id) {
-    return res.status(403).json({ ok: false, error: 'Usuario sin franquicia asignada' });
-  }
-  req.tenantScope = { global: false, franquicia_id: user.franquicia_id };
-  return next();
-}
-
 const createFranquiciasRouter = tryRequire('./src/routes/franquicias.routes');
 if (typeof createFranquiciasRouter === 'function') {
   app.use('/api/franquicias', createFranquiciasRouter(pool));
@@ -1296,7 +1442,7 @@ if (typeof createAtribucionRouter === 'function') {
 }
 
 // =======================================================
-// RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY)
+// RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY + GUARD)
 // =======================================================
 const apiKeyAuth = require('./src/middleware/apiKey');
 
@@ -1307,34 +1453,34 @@ const noticiasRoutes = require('./src/routes/noticias.routes')(pool);
 app.use('/api/noticias', noticiasRoutes);
 
 const academicoRoutes = require('./src/routes/academico.routes')(pool);
-app.use('/api/academico', apiKeyAuth, academicoRoutes);
+app.use('/api/academico', apiKeyAuth, enforceTenantIsolation, academicoRoutes);
 
 const alianzasRoutes = require('./src/routes/alianzas.routes')(pool);
-app.use('/api/alianzas', apiKeyAuth, alianzasRoutes);
+app.use('/api/alianzas', apiKeyAuth, enforceTenantIsolation, alianzasRoutes);
 
 const expedienteRoutes = require('./src/routes/expediente.routes')(pool);
-app.use('/api/expediente', apiKeyAuth, expedienteRoutes);
+app.use('/api/expediente', apiKeyAuth, enforceTenantIsolation, expedienteRoutes);
 
 const finanzasRoutes = require('./src/routes/finanzas.routes')(pool);
-app.use('/api/finanzas', apiKeyAuth, finanzasRoutes);
+app.use('/api/finanzas', apiKeyAuth, enforceTenantIsolation, finanzasRoutes);
 
 const hubspotRoutes = require('./src/routes/hubspot.routes')(pool);
-app.use('/api/hubspot', apiKeyAuth, hubspotRoutes);
+app.use('/api/hubspot', apiKeyAuth, enforceTenantIsolation, hubspotRoutes);
 
 const clasesRoutes = require('./src/routes/clases.routes')(pool);
-app.use('/api/clases', apiKeyAuth, clasesRoutes);
+app.use('/api/clases', apiKeyAuth, enforceTenantIsolation, clasesRoutes);
 
 const archivosRoutes = require('./src/routes/archivos.routes')(pool);
-app.use('/api/archivos', apiKeyAuth, archivosRoutes);
+app.use('/api/archivos', apiKeyAuth, enforceTenantIsolation, archivosRoutes);
 
 const evaluacionRoutes = require('./src/routes/evaluacion.routes')(pool);
-app.use('/api/evaluacion', apiKeyAuth, evaluacionRoutes);
+app.use('/api/evaluacion', apiKeyAuth, enforceTenantIsolation, evaluacionRoutes);
 
 const cierreRoutes = require('./src/routes/cierre.routes')(pool);
-app.use('/api/cierre', apiKeyAuth, cierreRoutes);
+app.use('/api/cierre', apiKeyAuth, enforceTenantIsolation, cierreRoutes);
 
 const constanciasRoutes = require('./src/routes/constancias.routes')(pool);
-app.use('/api/constancias', apiKeyAuth, constanciasRoutes);
+app.use('/api/constancias', apiKeyAuth, enforceTenantIsolation, constanciasRoutes);
 
 const personasRoutes = require('./src/routes/personas.routes')(pool);
 
@@ -1348,19 +1494,19 @@ publicPersonasRouter.post('/registro-alumno-db', publicAdmissionLimiter, (req, r
   return personasRoutes(req, res, next);
 });
 app.use('/api/personas', publicPersonasRouter);
-app.use('/api/personas', apiKeyAuth, personasRoutes);
+app.use('/api/personas', apiKeyAuth, enforceTenantIsolation, personasRoutes);
 
 const operacionCeRoutes = require('./src/routes/operacion_ce.routes')(pool);
-app.use('/api/operacion-ce', apiKeyAuth, operacionCeRoutes);
+app.use('/api/operacion-ce', apiKeyAuth, enforceTenantIsolation, operacionCeRoutes);
 
 const usuariosCeRoutes = require('./src/routes/usuarios.routes')(pool);
-app.use('/api/usuarios', apiKeyAuth, usuariosCeRoutes);
+app.use('/api/usuarios', apiKeyAuth, enforceTenantIsolation, usuariosCeRoutes);
 
 const avisosRoutes = require('./src/routes/avisos.routes')(pool);
-app.use('/api/avisos', apiKeyAuth, avisosRoutes);
+app.use('/api/avisos', apiKeyAuth, enforceTenantIsolation, avisosRoutes);
 
 const titulacionRoutes = require('./src/routes/titulacion.routes')(pool);
-app.use('/api/titulacion', apiKeyAuth, titulacionRoutes);
+app.use('/api/titulacion', apiKeyAuth, enforceTenantIsolation, titulacionRoutes);
 
 const cursosDiplomadosRoutes = createCursosDiplomadosRouter(pool);
 
@@ -1370,10 +1516,10 @@ publicCursosDiplomadosRouter.post('/inscripciones', publicAdmissionLimiter, (req
   return cursosDiplomadosRoutes(req, res, next);
 });
 app.use('/api/cursos-diplomados', publicCursosDiplomadosRouter);
-app.use('/api/cursos-diplomados', apiKeyAuth, cursosDiplomadosRoutes);
+app.use('/api/cursos-diplomados', apiKeyAuth, enforceTenantIsolation, cursosDiplomadosRoutes);
 
 const cohortesRoutes = require('./src/routes/cohortes.routes')(pool);
-app.use('/api/cohortes', apiKeyAuth, cohortesRoutes);
+app.use('/api/cohortes', apiKeyAuth, enforceTenantIsolation, cohortesRoutes);
 
 const newslettersRoutes = require('./src/routes/newsletters.routes')(pool);
 app.use('/api/newsletters', newslettersRoutes);
@@ -1382,8 +1528,7 @@ const registroAlumnoRoutes = require('./src/routes/registroAlumno')(pool);
 app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
-app.use('/api/alianza-codigos', apiKeyAuth, alianzaCodigosRoutes);
-
+app.use('/api/alianza-codigos', apiKeyAuth, enforceTenantIsolation, alianzaCodigosRoutes);
 
 const catalogosRouter = require('./src/catalogos/routes');
 app.set('pool', pool);
@@ -1422,7 +1567,6 @@ app.use(
   requireCatalogosAdmin,
   catalogosRouter
 );
-
 
 app.locals.requireAdminTenantScope = requireAdminTenantScope;
 
