@@ -873,7 +873,6 @@ function parseAdminModules(rawAcciones, { esAlcanceGlobal = false, isStaff = fal
   };
 }
 
-
 // --- API INICIO DE SESIÓN (HUBSPOT + PUENTE usuarios_administrativos) ---
 app.post('/api/login', async (req, res) => {
   const { email, password } = req.body || {};
@@ -947,6 +946,7 @@ app.post('/api/login', async (req, res) => {
         ua.departamento,
         ua.estatus,
         ua.franquicia_id,
+        ua.acciones,
         COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
         ra.clave_rol AS rol_codigo,
         ra.nombre_rol AS rol_nombre
@@ -1023,6 +1023,14 @@ app.post('/api/login', async (req, res) => {
       { expiresIn: '24h' }
     );
 
+    const modules = isStaff
+      ? parseAdminModules(adminRow?.acciones, {
+          esAlcanceGlobal,
+          isStaff,
+          userRole,
+        })
+      : null;
+
     return res.status(200).json({
       success: true,
       message: 'Inicio de sesión exitoso.',
@@ -1041,6 +1049,7 @@ app.post('/api/login', async (req, res) => {
         es_alcance_global: esAlcanceGlobal,
         nombre_mostrar: adminRow?.nombre_mostrar || '',
         departamento: adminRow?.departamento || '',
+        modules,
       },
     });
   } catch (error) {
@@ -1087,45 +1096,51 @@ app.get('/api/profile', verifySession, async (req, res) => {
       franquicia_id: req.user.franquicia_id || null,
       es_alcance_global: Boolean(req.user.es_alcance_global),
       user_role: req.user.user_role || props.user_role || '',
+      modules: req.user.modules || null,
     };
 
-    if (!adminState.usuario_id) {
-      const cleanEmail = String(props.email || req.user.email || '').trim().toLowerCase();
-      const { rows } = await pool.query(
-        `SELECT
-           ua.usuario_id,
-           ua.persona_id,
-           ua.rol_id,
-           ua.franquicia_id,
-           COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
-           ra.clave_rol AS rol_codigo,
-           ra.nombre_rol AS rol_nombre
-         FROM public.usuarios_administrativos ua
-         LEFT JOIN public.roles_administrativos ra
-           ON ra.rol_id = ua.rol_id
-         WHERE LOWER(TRIM(ua.estatus)) = 'activo'
-           AND (
-             (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
-             OR LOWER(TRIM(ua.email_acceso)) = $2
-           )
-         ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
-         LIMIT 1`,
-        [String(contactData.id), cleanEmail]
-      );
+    const cleanEmail = String(props.email || req.user.email || '').trim().toLowerCase();
+    const { rows } = await pool.query(
+      `SELECT
+         ua.usuario_id,
+         ua.persona_id,
+         ua.rol_id,
+         ua.franquicia_id,
+         ua.acciones,
+         COALESCE(ua.es_alcance_global, FALSE) AS es_alcance_global,
+         ra.clave_rol AS rol_codigo,
+         ra.nombre_rol AS rol_nombre
+       FROM public.usuarios_administrativos ua
+       LEFT JOIN public.roles_administrativos ra
+         ON ra.rol_id = ua.rol_id
+       WHERE LOWER(TRIM(ua.estatus)) = 'activo'
+         AND (
+           (ua.hubspot_contact_id IS NOT NULL AND ua.hubspot_contact_id::text = $1)
+           OR LOWER(TRIM(ua.email_acceso)) = $2
+         )
+       ORDER BY CASE WHEN ua.hubspot_contact_id::text = $1 THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [String(contactData.id), cleanEmail]
+    );
 
-      if (rows[0]) {
-        const row = rows[0];
-        const esGlobal = Boolean(row.es_alcance_global);
-        adminState = {
-          is_staff: true,
-          usuario_id: row.usuario_id,
-          persona_id: row.persona_id,
-          rol_id: row.rol_id ?? null,
-          franquicia_id: esGlobal ? null : (row.franquicia_id || null),
-          es_alcance_global: esGlobal,
-          user_role: row.rol_codigo || row.rol_nombre || adminState.user_role,
-        };
-      }
+    if (rows[0]) {
+      const row = rows[0];
+      const esGlobal = Boolean(row.es_alcance_global);
+      const rolCod = row.rol_codigo || row.rol_nombre || adminState.user_role;
+      adminState = {
+        is_staff: true,
+        usuario_id: row.usuario_id,
+        persona_id: row.persona_id,
+        rol_id: row.rol_id ?? null,
+        franquicia_id: esGlobal ? null : (row.franquicia_id || null),
+        es_alcance_global: esGlobal,
+        user_role: rolCod,
+        modules: parseAdminModules(row.acciones, {
+          esAlcanceGlobal: esGlobal,
+          isStaff: true,
+          userRole: rolCod,
+        }),
+      };
     }
 
     const franquiciaFinal = adminState.es_alcance_global ? null : adminState.franquicia_id;
@@ -1150,6 +1165,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
         rol_id: adminState.rol_id,
         franquicia_id: franquiciaFinal,
         es_alcance_global: adminState.es_alcance_global,
+        modules: adminState.is_staff ? adminState.modules : null,
       },
     });
   } catch (error) {
@@ -1619,14 +1635,18 @@ app.use('/api/catalogos', (req, res, next) => {
 function requireCatalogosAdmin(req, res, next) {
   const user = req.user || {};
   const role = String(user.user_role || user.rol || user.role || '').toLowerCase();
+  const mod = user.modules?.admin_catalogos;
+  const hasModuleAccess = Boolean(mod && mod.can_access === true && mod.mode && mod.mode !== 'none');
+
   const autorizado =
-    user.es_alcance_global === true ||
-    ['superadmin', 'admin', 'matriz', 'direccion_general'].includes(role);
+    (user.es_alcance_global === true && user.is_staff === true) ||
+    ['superadmin', 'admin', 'matriz', 'direccion_general'].includes(role) ||
+    hasModuleAccess;
 
   if (!autorizado) {
     return res.status(403).json({
       ok: false,
-      error: 'Acceso denegado: se requiere rol Admin/SuperAdmin o alcance global.',
+      error: 'Acceso denegado: se requiere rol Admin/SuperAdmin, alcance global o permiso en admin_catalogos.',
     });
   }
   return next();
