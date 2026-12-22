@@ -1,4 +1,50 @@
 const express = require('express');
+const { withTenantTransaction, assertValidUuid } = require('../middleware/tenantContext');
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  return { tenantId: null, isMatrixAdmin: allowPublicRead, failClosed: !allowPublicRead };
+}
+
+function handleTxError(res, err, routeLabel) {
+  console.error(`Error en ${routeLabel}:`, err);
+  if (err.code === '42501') {
+    return res.status(403).json({
+      ok: false,
+      error: 'Operación bloqueada por política RLS multi-tenant'
+    });
+  }
+  return res.status(err.statusCode || 500).json({
+    ok: false,
+    error: err.message,
+    code: err.code || null
+  });
+}
 
 module.exports = function createCierreRouter(pool) {
   const router = express.Router();
@@ -174,55 +220,57 @@ module.exports = function createCierreRouter(pool) {
     const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
 
     try {
-      const { rows } = await pool.query(
-        `SELECT ip.inscripcion_id, ip.alumno_id, ip.plan_id, ip.generacion,
-                ip.estatus AS estatus_inscripcion,
-                a.matricula,
-                p.nombre, p.apellido_paterno, p.apellido_materno, p.email_personal,
-                pe.clave_plan, pe.nombre_plan, pe.total_creditos_requeridos,
-                prog.nombre_programa,
-                ca.cierre_id,
-                COALESCE(ca.promedio_general, 0) AS promedio_general,
-                COALESCE(ca.creditos_acumulados, 0) AS creditos_acumulados,
-                COALESCE(ca.creditos_requeridos, pe.total_creditos_requeridos) AS creditos_requeridos,
-                COALESCE(ca.porcentaje_avance, 0) AS porcentaje_avance,
-                COALESCE(ca.materias_aprobadas, 0) AS materias_aprobadas,
-                COALESCE(ca.materias_reprobadas, 0) AS materias_reprobadas,
-                COALESCE(ca.materias_cursando, 0) AS materias_cursando,
-                COALESCE(ca.expediente_sep_completo, FALSE) AS expediente_sep_completo,
-                COALESCE(ca.estatus_egreso, 'en_curso') AS estatus_egreso,
-                ca.fecha_egreso, ca.fecha_titulacion, ca.observaciones, ca.calculado_en
-         FROM public.inscripciones_programa ip
-         JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
-         LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
-         LEFT JOIN public.cierres_academicos_alumno ca ON ca.inscripcion_id = ip.inscripcion_id
-         ${whereClause}
-         ORDER BY a.matricula ASC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        const { rows: r } = await client.query(
+          `SELECT ip.inscripcion_id, ip.alumno_id, ip.plan_id, ip.generacion,
+                  ip.estatus AS estatus_inscripcion,
+                  a.matricula,
+                  p.nombre, p.apellido_paterno, p.apellido_materno, p.email_personal,
+                  pe.clave_plan, pe.nombre_plan, pe.total_creditos_requeridos,
+                  prog.nombre_programa,
+                  ca.cierre_id,
+                  COALESCE(ca.promedio_general, 0) AS promedio_general,
+                  COALESCE(ca.creditos_acumulados, 0) AS creditos_acumulados,
+                  COALESCE(ca.creditos_requeridos, pe.total_creditos_requeridos) AS creditos_requeridos,
+                  COALESCE(ca.porcentaje_avance, 0) AS porcentaje_avance,
+                  COALESCE(ca.materias_aprobadas, 0) AS materias_aprobadas,
+                  COALESCE(ca.materias_reprobadas, 0) AS materias_reprobadas,
+                  COALESCE(ca.materias_cursando, 0) AS materias_cursando,
+                  COALESCE(ca.expediente_sep_completo, FALSE) AS expediente_sep_completo,
+                  COALESCE(ca.estatus_egreso, 'en_curso') AS estatus_egreso,
+                  ca.fecha_egreso, ca.fecha_titulacion, ca.observaciones, ca.calculado_en
+           FROM public.inscripciones_programa ip
+           JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+           LEFT JOIN public.programas_academicos prog ON prog.programa_id = r.programa_id
+           LEFT JOIN public.cierres_academicos_alumno ca ON ca.inscripcion_id = ip.inscripcion_id
+           ${whereClause}
+           ORDER BY a.matricula ASC`,
+          valores
+        );
+        return r;
+      });
       res.json({ ok: true, data: rows });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      return handleTxError(res, err, 'GET /api/cierre/resumen');
     }
   });
 
   // GET /api/cierre/inscripcion/:inscripcionId
   router.get('/inscripcion/:inscripcionId', async (req, res) => {
     const { inscripcionId } = req.params;
-    const client = await pool.connect();
     try {
-      const detalle = await calcularResumenInscripcion(client, inscripcionId);
+      const detalle = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        return calcularResumenInscripcion(client, inscripcionId);
+      });
       if (!detalle) {
         return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
       }
       res.json({ ok: true, data: detalle });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      return handleTxError(res, err, 'GET /api/cierre/inscripcion/:inscripcionId');
     }
   });
 
@@ -237,89 +285,88 @@ module.exports = function createCierreRouter(pool) {
       sincronizar_inscripcion = true
     } = req.body || {};
 
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
+      const out = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        const detalle = await calcularResumenInscripcion(client, inscripcionId);
+        if (!detalle) {
+          return { notFound: true };
+        }
 
-      const detalle = await calcularResumenInscripcion(client, inscripcionId);
-      if (!detalle) {
-        await client.query('ROLLBACK');
+        const r = detalle.resumen;
+        const estatusFinal = estatus_egreso && String(estatus_egreso).trim()
+          ? String(estatus_egreso).trim()
+          : r.estatus_egreso_sugerido;
+
+        const fechaEgresoFinal = fecha_egreso ||
+          (estatusFinal === 'egresado' || estatusFinal === 'titulado'
+            ? (detalle.cierre_guardado?.fecha_egreso || new Date().toISOString().slice(0, 10))
+            : null);
+
+        const fechaTitulacionFinal = fecha_titulacion ||
+          (estatusFinal === 'titulado'
+            ? (detalle.cierre_guardado?.fecha_titulacion || new Date().toISOString().slice(0, 10))
+            : null);
+
+        const { rows } = await client.query(
+          `INSERT INTO public.cierres_academicos_alumno
+             (inscripcion_id, promedio_general, creditos_acumulados, creditos_requeridos,
+              porcentaje_avance, materias_aprobadas, materias_reprobadas, materias_cursando,
+              expediente_sep_completo, estatus_egreso, fecha_egreso, fecha_titulacion,
+              observaciones, calculado_en)
+           VALUES ($1::uuid, $2::numeric, $3::numeric, $4::numeric, $5::numeric,
+                   $6::int, $7::int, $8::int, $9::boolean, $10, $11::date, $12::date, $13, NOW())
+           ON CONFLICT (inscripcion_id) DO UPDATE
+           SET promedio_general = EXCLUDED.promedio_general,
+               creditos_acumulados = EXCLUDED.creditos_acumulados,
+               creditos_requeridos = EXCLUDED.creditos_requeridos,
+               porcentaje_avance = EXCLUDED.porcentaje_avance,
+               materias_aprobadas = EXCLUDED.materias_aprobadas,
+               materias_reprobadas = EXCLUDED.materias_reprobadas,
+               materias_cursando = EXCLUDED.materias_cursando,
+               expediente_sep_completo = EXCLUDED.expediente_sep_completo,
+               estatus_egreso = EXCLUDED.estatus_egreso,
+               fecha_egreso = COALESCE(EXCLUDED.fecha_egreso, public.cierres_academicos_alumno.fecha_egreso),
+               fecha_titulacion = COALESCE(EXCLUDED.fecha_titulacion, public.cierres_academicos_alumno.fecha_titulacion),
+               observaciones = COALESCE(EXCLUDED.observaciones, public.cierres_academicos_alumno.observaciones),
+               calculado_en = NOW(),
+               updated_at = NOW()
+           RETURNING *`,
+          [
+            inscripcionId,
+            r.promedio_general,
+            r.creditos_acumulados,
+            r.creditos_requeridos,
+            r.porcentaje_avance,
+            r.materias_aprobadas,
+            r.materias_reprobadas,
+            r.materias_cursando,
+            r.expediente_sep_completo,
+            estatusFinal,
+            fechaEgresoFinal,
+            fechaTitulacionFinal,
+            observaciones
+          ]
+        );
+
+        if (sincronizar_inscripcion && (estatusFinal === 'egresado' || estatusFinal === 'titulado')) {
+          await client.query(
+            `UPDATE public.inscripciones_programa
+             SET estatus = $1, updated_at = NOW()
+             WHERE inscripcion_id = $2::uuid`,
+            [estatusFinal, inscripcionId]
+          );
+        }
+
+        const actualizado = await calcularResumenInscripcion(client, inscripcionId);
+        return { cierre: rows[0], data: actualizado };
+      });
+
+      if (out.notFound) {
         return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
       }
-
-      const r = detalle.resumen;
-      const estatusFinal = estatus_egreso && String(estatus_egreso).trim()
-        ? String(estatus_egreso).trim()
-        : r.estatus_egreso_sugerido;
-
-      const fechaEgresoFinal = fecha_egreso ||
-        (estatusFinal === 'egresado' || estatusFinal === 'titulado'
-          ? (detalle.cierre_guardado?.fecha_egreso || new Date().toISOString().slice(0, 10))
-          : null);
-
-      const fechaTitulacionFinal = fecha_titulacion ||
-        (estatusFinal === 'titulado'
-          ? (detalle.cierre_guardado?.fecha_titulacion || new Date().toISOString().slice(0, 10))
-          : null);
-
-      const { rows } = await client.query(
-        `INSERT INTO public.cierres_academicos_alumno
-           (inscripcion_id, promedio_general, creditos_acumulados, creditos_requeridos,
-            porcentaje_avance, materias_aprobadas, materias_reprobadas, materias_cursando,
-            expediente_sep_completo, estatus_egreso, fecha_egreso, fecha_titulacion,
-            observaciones, calculado_en)
-         VALUES ($1::uuid, $2::numeric, $3::numeric, $4::numeric, $5::numeric,
-                 $6::int, $7::int, $8::int, $9::boolean, $10, $11::date, $12::date, $13, NOW())
-         ON CONFLICT (inscripcion_id) DO UPDATE
-         SET promedio_general = EXCLUDED.promedio_general,
-             creditos_acumulados = EXCLUDED.creditos_acumulados,
-             creditos_requeridos = EXCLUDED.creditos_requeridos,
-             porcentaje_avance = EXCLUDED.porcentaje_avance,
-             materias_aprobadas = EXCLUDED.materias_aprobadas,
-             materias_reprobadas = EXCLUDED.materias_reprobadas,
-             materias_cursando = EXCLUDED.materias_cursando,
-             expediente_sep_completo = EXCLUDED.expediente_sep_completo,
-             estatus_egreso = EXCLUDED.estatus_egreso,
-             fecha_egreso = COALESCE(EXCLUDED.fecha_egreso, public.cierres_academicos_alumno.fecha_egreso),
-             fecha_titulacion = COALESCE(EXCLUDED.fecha_titulacion, public.cierres_academicos_alumno.fecha_titulacion),
-             observaciones = COALESCE(EXCLUDED.observaciones, public.cierres_academicos_alumno.observaciones),
-             calculado_en = NOW(),
-             updated_at = NOW()
-         RETURNING *`,
-        [
-          inscripcionId,
-          r.promedio_general,
-          r.creditos_acumulados,
-          r.creditos_requeridos,
-          r.porcentaje_avance,
-          r.materias_aprobadas,
-          r.materias_reprobadas,
-          r.materias_cursando,
-          r.expediente_sep_completo,
-          estatusFinal,
-          fechaEgresoFinal,
-          fechaTitulacionFinal,
-          observaciones
-        ]
-      );
-
-      if (sincronizar_inscripcion && (estatusFinal === 'egresado' || estatusFinal === 'titulado')) {
-        await client.query(
-          `UPDATE public.inscripciones_programa
-           SET estatus = $1, updated_at = NOW()
-           WHERE inscripcion_id = $2::uuid`,
-          [estatusFinal, inscripcionId]
-        );
-      }
-
-      await client.query('COMMIT');
-      const actualizado = await calcularResumenInscripcion(pool, inscripcionId);
-      res.json({ ok: true, cierre: rows[0], data: actualizado });
+      res.json({ ok: true, cierre: out.cierre, data: out.data });
     } catch (err) {
-      await client.query('ROLLBACK');
-      res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      return handleTxError(res, err, 'POST /api/cierre/inscripcion/:inscripcionId/calcular');
     }
   });
 
@@ -334,31 +381,34 @@ module.exports = function createCierreRouter(pool) {
     } = req.body || {};
 
     try {
-      const { rows } = await pool.query(
-        `UPDATE public.cierres_academicos_alumno
-         SET estatus_egreso = COALESCE(NULLIF($1, ''), estatus_egreso),
-             fecha_egreso = COALESCE($2::date, fecha_egreso),
-             fecha_titulacion = COALESCE($3::date, fecha_titulacion),
-             observaciones = COALESCE($4, observaciones),
-             updated_at = NOW()
-         WHERE cierre_id = $5::uuid
-         RETURNING *`,
-        [
-          estatus_egreso || null,
-          fecha_egreso || null,
-          fecha_titulacion || null,
-          observaciones ?? null,
-          cierreId
-        ]
-      );
+      const row = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        const { rows } = await client.query(
+          `UPDATE public.cierres_academicos_alumno
+           SET estatus_egreso = COALESCE(NULLIF($1, ''), estatus_egreso),
+               fecha_egreso = COALESCE($2::date, fecha_egreso),
+               fecha_titulacion = COALESCE($3::date, fecha_titulacion),
+               observaciones = COALESCE($4, observaciones),
+               updated_at = NOW()
+           WHERE cierre_id = $5::uuid
+           RETURNING *`,
+          [
+            estatus_egreso || null,
+            fecha_egreso || null,
+            fecha_titulacion || null,
+            observaciones ?? null,
+            cierreId
+          ]
+        );
+        return rows[0] || null;
+      });
 
-      if (!rows.length) {
+      if (!row) {
         return res.status(404).json({ ok: false, error: 'Cierre académico no encontrado' });
       }
 
-      res.json({ ok: true, data: rows[0] });
+      res.json({ ok: true, data: row });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err.message });
+      return handleTxError(res, err, 'PATCH /api/cierre/:cierreId');
     }
   });
 

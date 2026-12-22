@@ -12,6 +12,11 @@ const { Pool } = require('pg');
 const { Resend } = require('resend');
 const verifySession = require('./verifySession');
 const { createAlianzaCodigosService } = require('./src/services/alianzaCodigos.service');
+const {
+  createTenantMiddleware,
+  withTenantTransaction,
+  assertValidUuid,
+} = require('./src/middleware/tenantContext');
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -33,6 +38,28 @@ const pool = new Pool({
   port: DBPort,
   ssl: DB_SSL ? { rejectUnauthorized: false } : false,
 });
+
+async function verifyPoolRoleCapabilities() {
+  try {
+    const { rows } = await pool.query(
+      `SELECT current_user AS role_name, rolsuper, rolbypassrls
+       FROM pg_roles
+       WHERE rolname = current_user`
+    );
+    const info = rows[0];
+    if (!info) return;
+
+    if (info.rolsuper || info.rolbypassrls) {
+      console.warn(
+        `[rls-seguridad] El rol de BD "${info.role_name}" tiene rolsuper=${info.rolsuper} / rolbypassrls=${info.rolbypassrls}. En producción usa un rol de aplicación sin BYPASSRLS.`
+      );
+    } else {
+      console.log(`[rls-seguridad] Rol de BD "${info.role_name}" verificado sin BYPASSRLS.`);
+    }
+  } catch (err) {
+    console.warn('[rls-seguridad] No se pudieron verificar capacidades del rol:', err.message);
+  }
+}
 
 const allowedOrigins = new Set([
   'https://boardroom-business.school',
@@ -111,8 +138,8 @@ function extractRequestedFranquiciaId(req) {
 }
 
 function auditCrossTenantAccess(req, targetFranquiciaId, actorId) {
-  pool
-    .query(
+  withTenantTransaction(pool, { isMatrixAdmin: true, statementTimeoutMs: 5000 }, async (client) => {
+    await client.query(
       `INSERT INTO public.bitacora_auditoria_ce
          (modulo, accion, entidad, registro_id, usuario_actor, detalle_json)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
@@ -127,8 +154,8 @@ function auditCrossTenantAccess(req, targetFranquiciaId, actorId) {
           path: req.originalUrl,
         }),
       ]
-    )
-    .catch(() => {});
+    );
+  }).catch(() => {});
 }
 
 function resolveTenantScopeFromRequest(req) {
@@ -136,19 +163,20 @@ function resolveTenantScopeFromRequest(req) {
   const tenantCtx = req.tenant || null;
 
   // 1) API key / tenant middleware ya resuelto
-  if (tenantCtx?.franquiciaId) {
+  if (tenantCtx?.franquicia_id || tenantCtx?.franquiciaId) {
+    const resolvedId = String(tenantCtx.franquicia_id || tenantCtx.franquiciaId);
     return {
       source: 'api_key',
       global: false,
-      franquicia_id: String(tenantCtx.franquiciaId),
+      franquicia_id: resolvedId,
       scopes: Array.isArray(tenantCtx.scopes) ? tenantCtx.scopes : [],
-      actorId: tenantCtx.actorId || null,
+      actorId: tenantCtx.key_id || tenantCtx.actorId || null,
     };
   }
 
   // 2) Usuario autenticado vía JWT / sesión
   if (user?.is_staff) {
-    if (user.es_alcance_global === true) {
+    if (user.es_alcance_global === true || req.tenantAuthMode === 'master_key') {
       return {
         source: 'session_global',
         global: true,
@@ -183,17 +211,24 @@ function enforceTenantIsolation(req, res, next) {
   const requestedTenantId = extractRequestedFranquiciaId(req);
 
   if (requestedTenantId) {
-    const requestedStr = String(requestedTenantId).trim();
+    let requestedStr;
+    try {
+      requestedStr = assertValidUuid(String(requestedTenantId), 'franquicia_id');
+    } catch {
+      return res.status(400).json({
+        ok: false,
+        error: 'Identificador de franquicia inválido.',
+      });
+    }
 
     if (!baseScope.global) {
-      if (requestedStr !== baseScope.franquicia_id) {
+      if (requestedStr !== baseScope.franquicia_id.toLowerCase()) {
         return res.status(403).json({
           ok: false,
           error: 'Acceso denegado: no puedes operar sobre otra franquicia.',
         });
       }
     } else {
-      // Alcance global puede seleccionar explícitamente una franquicia objetivo
       req.tenantScope = {
         ...baseScope,
         global: false,
@@ -208,7 +243,6 @@ function enforceTenantIsolation(req, res, next) {
     }
   }
 
-  // Nunca permitir que el cliente inyecte una franquicia ajena en body
   if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'franquicia_id')) {
     if (!baseScope.global) {
       req.body.franquicia_id = baseScope.franquicia_id;
@@ -248,17 +282,19 @@ app.get('/api/wakeup', async (_req, res) => {
 // =======================================================
 // MULTI TENANT SESSIONS & GUARDS (ANTES DE RUTAS /api)
 // =======================================================
-const tenantContextMiddleware = tryRequire('./src/middleware/tenantContext');
 const tenantGuardsMiddleware = tryRequire('./src/middleware/tenantGuards');
 const { createTenantAuthMiddleware } = require('./src/middleware/tenantAuth');
 const createCursosDiplomadosRouter = require('./src/routes/cursos_diplomados.routes');
 
-if (typeof tenantContextMiddleware === 'function') {
-  app.use('/api', tenantContextMiddleware);
-}
+// 1) Resuelve API key / master_key e inyecta req.db.runInTenantTx(fn) con RLS LOCAL
+app.use('/api', createTenantMiddleware(pool));
+
+// 2) Guards adicionales opcionales
 if (typeof tenantGuardsMiddleware === 'function') {
   app.use('/api', tenantGuardsMiddleware);
 }
+
+// 3) Auth/sesión de tenant
 if (typeof createTenantAuthMiddleware === 'function') {
   app.use(
     '/api',
@@ -488,24 +524,31 @@ app.post('/api/reginhouse', publicAdmissionLimiter, registrarContactoWeb);
 // ==========================================
 // ENDPOINT: GET /api/catalogos-registro
 // ==========================================
-app.get('/api/catalogos-registro', async (_req, res) => {
+app.get('/api/catalogos-registro', async (req, res) => {
   try {
-    const planesQuery = `
-      SELECT *
-      FROM public.planes_estudio
-      ORDER BY plan_id ASC
-    `;
+    const runCatalogTx = req.db?.runInTenantTx
+      ? (fn) => req.db.runInTenantTx(fn)
+      : (fn) => withTenantTransaction(pool, { isMatrixAdmin: false, failClosed: true }, fn);
 
-    const ciclosQuery = `
-      SELECT ciclo_id, codigo_ciclo, nombre_ciclo, fecha_inicio, fecha_fin
-      FROM public.ciclos_escolares
-      ORDER BY fecha_inicio ASC, ciclo_id ASC
-    `;
+    const { planesRes, ciclosRes } = await runCatalogTx(async (client) => {
+      const planesQuery = `
+        SELECT *
+        FROM public.planes_estudio
+        ORDER BY plan_id ASC
+      `;
 
-    const [planesRes, ciclosRes] = await Promise.all([
-      pool.query(planesQuery),
-      pool.query(ciclosQuery),
-    ]);
+      const ciclosQuery = `
+        SELECT ciclo_id, codigo_ciclo, nombre_ciclo, fecha_inicio, fecha_fin
+        FROM public.ciclos_escolares
+        ORDER BY fecha_inicio ASC, ciclo_id ASC
+      `;
+
+      const [pRes, cRes] = await Promise.all([
+        client.query(planesQuery),
+        client.query(ciclosQuery),
+      ]);
+      return { planesRes: pRes, ciclosRes: cRes };
+    });
 
     const planes = planesRes.rows.map((p) => ({
       plan_id: p.plan_id,
@@ -1101,7 +1144,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
   }
 });
 
-// --- EMPRESAS (AISLADO POR SESIÓN ADMIN / FRanquicia) ---
+// --- EMPRESAS (AISLADO POR SESIÓN ADMIN / FRANQUICIA) ---
 app.post('/api/companies', verifySession, requireAdminTenantScope, async (req, res) => {
   const { name, domain } = req.body || {};
 
@@ -1379,13 +1422,18 @@ function buildRssXml({ title, link, description, rows, detailPage, idField }) {
 
 app.get('/api/noticias/rss', async (_req, res) => {
   try {
-    const { rows } = await pool.query(`
-      SELECT *
-      FROM public.noticias
-      WHERE status = 'published'
-      ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
-      LIMIT 50
-    `);
+    const { rows } = await withTenantTransaction(
+      pool,
+      { isMatrixAdmin: false, failClosed: true },
+      async (client) =>
+        client.query(`
+          SELECT *
+          FROM public.noticias
+          WHERE status = 'published'
+          ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+          LIMIT 50
+        `)
+    );
 
     const xml = buildRssXml({
       title: 'Noticias — Boardroom Business School',
@@ -1406,13 +1454,18 @@ app.get('/api/noticias/rss', async (_req, res) => {
 
 app.get('/api/newsletters/rss', async (_req, res) => {
   try {
-    const { rows } = await pool.query(`
-      SELECT *
-      FROM public.newsletters
-      WHERE status = 'published'
-      ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
-      LIMIT 50
-    `);
+    const { rows } = await withTenantTransaction(
+      pool,
+      { isMatrixAdmin: false, failClosed: true },
+      async (client) =>
+        client.query(`
+          SELECT *
+          FROM public.newsletters
+          WHERE status = 'published'
+          ORDER BY published_at DESC NULLS LAST, created_at DESC NULLS LAST, id DESC
+          LIMIT 50
+        `)
+    );
 
     const xml = buildRssXml({
       title: 'Newsletters — Boardroom Business School',
@@ -1533,7 +1586,6 @@ app.use('/api/alianza-codigos', apiKeyAuth, enforceTenantIsolation, alianzaCodig
 const catalogosRouter = require('./src/catalogos/routes');
 app.set('pool', pool);
 
-// Lectura pública / compartida de catálogos
 app.use('/api/catalogos', (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
     return res.status(405).json({
@@ -1544,7 +1596,6 @@ app.use('/api/catalogos', (req, res, next) => {
   return catalogosRouter(req, res, next);
 });
 
-// Escritura autenticada por JWT (sin fallback a x-api-key)
 function requireCatalogosAdmin(req, res, next) {
   const user = req.user || {};
   const role = String(user.user_role || user.rol || user.role || '').toLowerCase();
@@ -1592,4 +1643,7 @@ setInterval(() => {
 }, 60 * 1000).unref();
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Backend API escuchando en puerto ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Backend API escuchando en puerto ${PORT}`);
+  verifyPoolRoleCapabilities();
+});

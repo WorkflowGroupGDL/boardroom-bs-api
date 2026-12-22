@@ -1,8 +1,56 @@
 // src/routes/noticias.js
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const { withTenantTransaction, assertValidUuid } = require('../middleware/tenantContext');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  return { tenantId: null, isMatrixAdmin: allowPublicRead, failClosed: !allowPublicRead };
+}
+
+function handleTxError(res, err, routeLabel) {
+  console.error(`Error en ${routeLabel}:`, err);
+  if (err.code === '42501') {
+    return res.status(403).json({
+      ok: false,
+      message: 'Operación bloqueada por política RLS multi-tenant',
+      error: 'Operación bloqueada por política RLS multi-tenant'
+    });
+  }
+  return res.status(err.statusCode || 500).json({
+    ok: false,
+    message: err.message,
+    error: err.message,
+    code: err.code || null
+  });
+}
 
 const CAMPOS_TEXTO = {
   categoria: 150,
@@ -336,7 +384,11 @@ function validarId(id) {
   return numero;
 }
 
-function responderError(res, error) {
+function responderError(res, error, routeLabel = 'noticias') {
+  if (error.code === '42501') {
+    return handleTxError(res, error, routeLabel);
+  }
+
   if (error.code === '23505') {
     return res.status(409).json({
       ok: false,
@@ -434,43 +486,51 @@ module.exports = function createNoticiasRouter(pool) {
         limitClause = `LIMIT $${valores.length}::int`;
       }
 
-      const resultado = await pool.query(
-        `SELECT
-           id, categoria, titulo, slug, subtitulo, resumen,
-           contenido_principal, imagen_portada, imagen_secundaria, alt_imagen,
-           autor, foto_autor, url_autor, cargo_autor,
-           meta_title, meta_description, meta_keywords,
-           activo, destacada, tiempo_lectura_min,
-           fecha_publicacion, fecha_creacion, fecha_actualizacion,
-           edicion, contenido, contenido_html, contenido_texto,
-           imagen_destacada_url, autor_nombre, es_exclusivo,
-           status, published_at, total_vistas_web, updated_at
-         FROM public.noticias
-         WHERE ${condiciones.join(' AND ')}
-         ORDER BY destacada DESC, fecha_publicacion DESC NULLS LAST, id DESC
-         ${limitClause}`,
-        valores
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        async (client) => client.query(
+          `SELECT
+             id, categoria, titulo, slug, subtitulo, resumen,
+             contenido_principal, imagen_portada, imagen_secundaria, alt_imagen,
+             autor, foto_autor, url_autor, cargo_autor,
+             meta_title, meta_description, meta_keywords,
+             activo, destacada, tiempo_lectura_min,
+             fecha_publicacion, fecha_creacion, fecha_actualizacion,
+             edicion, contenido, contenido_html, contenido_texto,
+             imagen_destacada_url, autor_nombre, es_exclusivo,
+             status, published_at, total_vistas_web, updated_at
+           FROM public.noticias
+           WHERE ${condiciones.join(' AND ')}
+           ORDER BY destacada DESC, fecha_publicacion DESC NULLS LAST, id DESC
+           ${limitClause}`,
+          valores
+        )
       );
 
       return res.json(resultado.rows);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'GET /api/noticias');
     }
   });
 
   // GET /api/noticias/categorias - Categorías activas disponibles
-  router.get('/categorias', async (_req, res) => {
+  router.get('/categorias', async (req, res) => {
     try {
-      const { rows } = await pool.query(`
-        SELECT categoria, COUNT(*)::int AS total
-        FROM public.noticias
-        WHERE activo = TRUE AND categoria IS NOT NULL AND BTRIM(categoria) <> ''
-        GROUP BY categoria
-        ORDER BY categoria ASC
-      `);
+      const { rows } = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        async (client) => client.query(`
+          SELECT categoria, COUNT(*)::int AS total
+          FROM public.noticias
+          WHERE activo = TRUE AND categoria IS NOT NULL AND BTRIM(categoria) <> ''
+          GROUP BY categoria
+          ORDER BY categoria ASC
+        `)
+      );
       return res.json({ ok: true, data: rows });
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'GET /api/noticias/categorias');
     }
   });
 
@@ -479,16 +539,20 @@ module.exports = function createNoticiasRouter(pool) {
   // =======================================================
 
   // GET /api/noticias/admin/todas - Lista todas (activas e inactivas)
-  router.get('/admin/todas', requireAdmin, async (_req, res) => {
+  router.get('/admin/todas', requireAdmin, async (req, res) => {
     try {
-      const resultado = await pool.query(`
-        SELECT *
-        FROM public.noticias
-        ORDER BY fecha_publicacion DESC NULLS LAST, id DESC
-      `);
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req),
+        async (client) => client.query(`
+          SELECT *
+          FROM public.noticias
+          ORDER BY fecha_publicacion DESC NULLS LAST, id DESC
+        `)
+      );
       return res.json(resultado.rows);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'GET /api/noticias/admin/todas');
     }
   });
 
@@ -496,9 +560,13 @@ module.exports = function createNoticiasRouter(pool) {
   router.get('/admin/:id', requireAdmin, async (req, res) => {
     try {
       const id = validarId(req.params.id);
-      const resultado = await pool.query(
-        'SELECT * FROM public.noticias WHERE id = $1::int LIMIT 1',
-        [id]
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req),
+        async (client) => client.query(
+          'SELECT * FROM public.noticias WHERE id = $1::int LIMIT 1',
+          [id]
+        )
       );
 
       if (!resultado.rowCount) {
@@ -507,7 +575,7 @@ module.exports = function createNoticiasRouter(pool) {
 
       return res.json(resultado.rows[0]);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'GET /api/noticias/admin/:id');
     }
   });
 
@@ -517,21 +585,27 @@ module.exports = function createNoticiasRouter(pool) {
       const raw = String(req.params.identificador || '').trim();
       const esNumerico = /^\d+$/.test(raw);
 
-      const resultado = esNumerico
-        ? await pool.query(
-            `UPDATE public.noticias
-             SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
-             WHERE id = $1::int AND activo = TRUE
-             RETURNING *`,
-            [Number(raw)]
-          )
-        : await pool.query(
-            `UPDATE public.noticias
-             SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
-             WHERE slug = $1 AND activo = TRUE
-             RETURNING *`,
-            [raw]
-          );
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        async (client) => (
+          esNumerico
+            ? client.query(
+                `UPDATE public.noticias
+                 SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
+                 WHERE id = $1::int AND activo = TRUE
+                 RETURNING *`,
+                [Number(raw)]
+              )
+            : client.query(
+                `UPDATE public.noticias
+                 SET total_vistas_web = COALESCE(total_vistas_web, 0) + 1
+                 WHERE slug = $1 AND activo = TRUE
+                 RETURNING *`,
+                [raw]
+              )
+        )
+      );
 
       if (!resultado.rowCount) {
         return res.status(404).json({ ok: false, message: 'Noticia oficial no encontrada.' });
@@ -539,7 +613,7 @@ module.exports = function createNoticiasRouter(pool) {
 
       return res.json(resultado.rows[0]);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'GET /api/noticias/:identificador');
     }
   });
 
@@ -551,16 +625,20 @@ module.exports = function createNoticiasRouter(pool) {
       const valores = Object.values(datos);
       const parametros = columnas.map((_, i) => `$${i + 1}`);
 
-      const resultado = await pool.query(
-        `INSERT INTO public.noticias (${columnas.join(', ')})
-         VALUES (${parametros.join(', ')})
-         RETURNING *`,
-        valores
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req),
+        async (client) => client.query(
+          `INSERT INTO public.noticias (${columnas.join(', ')})
+           VALUES (${parametros.join(', ')})
+           RETURNING *`,
+          valores
+        )
       );
 
       return res.status(201).json(resultado.rows[0]);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'POST /api/noticias');
     }
   });
 
@@ -577,12 +655,16 @@ module.exports = function createNoticiasRouter(pool) {
       asignaciones.push('fecha_actualizacion = NOW()');
       asignaciones.push('updated_at = NOW()');
 
-      const resultado = await pool.query(
-        `UPDATE public.noticias
-         SET ${asignaciones.join(', ')}
-         WHERE id = $${columnas.length + 1}::int
-         RETURNING *`,
-        [...Object.values(datos), id]
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req),
+        async (client) => client.query(
+          `UPDATE public.noticias
+           SET ${asignaciones.join(', ')}
+           WHERE id = $${columnas.length + 1}::int
+           RETURNING *`,
+          [...Object.values(datos), id]
+        )
       );
 
       if (!resultado.rowCount) {
@@ -591,7 +673,7 @@ module.exports = function createNoticiasRouter(pool) {
 
       return res.json(resultado.rows[0]);
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'PUT/PATCH /api/noticias/:id');
     }
   }
 
@@ -602,9 +684,13 @@ module.exports = function createNoticiasRouter(pool) {
   router.delete('/:id', requireAdmin, async (req, res) => {
     try {
       const id = validarId(req.params.id);
-      const resultado = await pool.query(
-        'DELETE FROM public.noticias WHERE id = $1::int RETURNING id',
-        [id]
+      const resultado = await withTenantTransaction(
+        pool,
+        resolverTxContext(req),
+        async (client) => client.query(
+          'DELETE FROM public.noticias WHERE id = $1::int RETURNING id',
+          [id]
+        )
       );
 
       if (!resultado.rowCount) {
@@ -613,7 +699,7 @@ module.exports = function createNoticiasRouter(pool) {
 
       return res.status(204).end();
     } catch (error) {
-      return responderError(res, error);
+      return responderError(res, error, 'DELETE /api/noticias/:id');
     }
   });
 

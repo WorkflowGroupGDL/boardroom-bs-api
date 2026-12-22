@@ -1,8 +1,54 @@
 const express = require('express');
+const { withTenantTransaction, assertValidUuid } = require('../middleware/tenantContext');
 const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  return { tenantId: null, isMatrixAdmin: allowPublicRead, failClosed: !allowPublicRead };
+}
+
+function handleTxError(res, err, routeLabel) {
+  console.error(`Error en ${routeLabel}:`, err);
+  if (err.code === '42501') {
+    return res.status(403).json({
+      ok: false,
+      error: 'Operación bloqueada por política RLS multi-tenant'
+    });
+  }
+  return res.status(err.statusCode || 500).json({
+    ok: false,
+    error: err.message,
+    code: err.code || null
+  });
+}
 
 function limpiarTexto(val, maxLen = 160) {
   if (val === undefined || val === null) return null;
@@ -57,52 +103,48 @@ module.exports = function createCohortesRouter(pool) {
       });
     }
 
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
+      const codigosRes = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        if (codigosExplicitos.length > 0) {
+          await client.query(
+            `UPDATE public.alianza_codigos
+             SET cohorte_codigo = COALESCE(cohorte_codigo, $1),
+                 programa_codigo = COALESCE(programa_codigo, $2),
+                 updated_at = NOW()
+             WHERE UPPER(codigo) = ANY($3::text[])`,
+            [cohorte, programa, codigosExplicitos.map((c) => c.toUpperCase())]
+          );
+        }
 
-      if (codigosExplicitos.length > 0) {
-        await client.query(
-          `UPDATE public.alianza_codigos
-           SET cohorte_codigo = COALESCE(cohorte_codigo, $1),
-               programa_codigo = COALESCE(programa_codigo, $2),
-               updated_at = NOW()
-           WHERE UPPER(codigo) = ANY($3::text[])`,
-          [cohorte, programa, codigosExplicitos.map((c) => c.toUpperCase())]
-        );
-      }
-
-      let codigosRes;
-      if (codigosExplicitos.length > 0) {
-        codigosRes = await client.query(
-          `SELECT DISTINCT codigo, programa_codigo, cohorte_codigo
-           FROM public.alianza_codigos
-           WHERE UPPER(codigo) = ANY($1::text[])
-           ORDER BY codigo ASC`,
-          [codigosExplicitos.map((c) => c.toUpperCase())]
-        );
-      } else if (programa) {
-        codigosRes = await client.query(
-          `SELECT DISTINCT codigo, programa_codigo, cohorte_codigo
-           FROM public.alianza_codigos
-           WHERE (
-             (cohorte_codigo IS NOT NULL AND UPPER(cohorte_codigo) = UPPER($1))
-             OR (programa_codigo IS NOT NULL AND UPPER(programa_codigo) = UPPER($2))
-           )
-           ORDER BY codigo ASC`,
-          [cohorte, programa]
-        );
-      } else {
-        codigosRes = await client.query(
+        if (codigosExplicitos.length > 0) {
+          return client.query(
+            `SELECT DISTINCT codigo, programa_codigo, cohorte_codigo
+             FROM public.alianza_codigos
+             WHERE UPPER(codigo) = ANY($1::text[])
+             ORDER BY codigo ASC`,
+            [codigosExplicitos.map((c) => c.toUpperCase())]
+          );
+        }
+        if (programa) {
+          return client.query(
+            `SELECT DISTINCT codigo, programa_codigo, cohorte_codigo
+             FROM public.alianza_codigos
+             WHERE (
+               (cohorte_codigo IS NOT NULL AND UPPER(cohorte_codigo) = UPPER($1))
+               OR (programa_codigo IS NOT NULL AND UPPER(programa_codigo) = UPPER($2))
+             )
+             ORDER BY codigo ASC`,
+            [cohorte, programa]
+          );
+        }
+        return client.query(
           `SELECT DISTINCT codigo, programa_codigo, cohorte_codigo
            FROM public.alianza_codigos
            WHERE cohorte_codigo IS NOT NULL AND UPPER(cohorte_codigo) = UPPER($1)
            ORDER BY codigo ASC`,
           [cohorte]
         );
-      }
-
-      await client.query('COMMIT');
+      });
 
       const codigosAfectados = codigosRes.rows.length
         ? codigosRes.rows.map((r) => normalizarCodigoAlianza(r.codigo)).filter(Boolean)
@@ -145,10 +187,7 @@ module.exports = function createCohortesRouter(pool) {
         eventos_encolados: eventosEncolados
       });
     } catch (err) {
-      await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      return handleTxError(res, err, 'POST /api/cohortes/confirmar');
     }
   });
 

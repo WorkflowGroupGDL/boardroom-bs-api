@@ -3,11 +3,14 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const {
+  withTenantTransaction,
+  assertValidUuid,
+} = require('../middleware/tenantContext');
+const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
 const { createResolverFranquiciaService } = require('../services/resolverFranquicia.service');
-
 
 const TIPOS_VALIDOS = ['Curso', 'Diplomado', 'Mini Curso'];
 const NIVELES_VALIDOS = ['Foundation', 'Intermediate', 'Advanced', 'Expert'];
@@ -346,39 +349,46 @@ function esTenantRestringido(req) {
   return !scopes.includes('*');
 }
 
-// async function resolverFranquiciaId(clientOrPool, req, codigoRaw, slugRaw = null) {
-//   if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
-//     return req.tenant.franquicia_id;
-//   }
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
 
-//   const cleanCodigo = textoOpcional(codigoRaw);
-//   if (cleanCodigo) {
-//     const { rows } = await clientOrPool.query(
-//       `SELECT id
-//        FROM public.franquicias
-//        WHERE estatus = 'activa'
-//          AND UPPER(codigo_referido) = UPPER($1)
-//        LIMIT 1`,
-//       [cleanCodigo.slice(0, 120)]
-//     );
-//     if (rows[0]?.id) return rows[0].id;
-//   }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
 
-//   const cleanSlug = textoOpcional(slugRaw);
-//   if (cleanSlug) {
-//     const { rows } = await clientOrPool.query(
-//       `SELECT id
-//        FROM public.franquicias
-//        WHERE estatus = 'activa'
-//          AND LOWER(slug) = LOWER($1)
-//        LIMIT 1`,
-//       [cleanSlug.slice(0, 120)]
-//     );
-//     if (rows[0]?.id) return rows[0].id;
-//   }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
 
-//   return null;
-// }
+  return {
+    tenantId: null,
+    isMatrixAdmin: allowPublicRead,
+    failClosed: !allowPublicRead
+  };
+}
 
 async function registrarAtribucionAlianzaEnInscripcion(client, {
   codigoReferido,
@@ -521,7 +531,6 @@ module.exports = function createCursosDiplomadosRouter(pool) {
   const alianzaService = createAlianzaCodigosService(pool);
   const { resolverFranquiciaDesdeRequest } = createResolverFranquiciaService();
 
-
   async function buscarCodigoAlianzaPorInscripcionCd(clientOrPool, inscripcionCdId) {
     if (!inscripcionCdId) return null;
     const idStr = String(inscripcionCdId);
@@ -617,23 +626,27 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
 
     const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    const txCtx = resolverTxContext(req, null, { allowPublicRead: true });
 
     try {
-      const { rows } = await pool.query(
-        `SELECT
-           c.*,
-           COALESCE(ins.total_inscritos, 0)::int AS total_inscritos
-         FROM public.cursos_diplomados c
-         LEFT JOIN (
-           SELECT curso_id, COUNT(*) AS total_inscritos
-           FROM public.inscripciones_cursos_diplomados
-           WHERE estatus <> 'baja'
-           GROUP BY curso_id
-         ) ins ON ins.curso_id = c.curso_id
-         ${whereClause}
-         ORDER BY c.destacado DESC, c.json_id ASC NULLS LAST, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT
+             c.*,
+             COALESCE(ins.total_inscritos, 0)::int AS total_inscritos
+           FROM public.cursos_diplomados c
+           LEFT JOIN (
+             SELECT curso_id, COUNT(*) AS total_inscritos
+             FROM public.inscripciones_cursos_diplomados
+             WHERE estatus <> 'baja'
+             GROUP BY curso_id
+           ) ins ON ins.curso_id = c.curso_id
+           ${whereClause}
+           ORDER BY c.destacado DESC, c.json_id ASC NULLS LAST, c.fecha_inicio ASC NULLS LAST, c.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
       return res.json({
         ok: true,
         tipos_disponibles: TIPOS_VALIDOS,
@@ -677,212 +690,211 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'El JSON debe contener un arreglo de cursos' });
     }
 
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
-      const procesados = [];
+      const procesados = await withTenantTransaction(pool, txCtx, async (client) => {
+        const out = [];
 
-      for (const item of cursos) {
-        const titulo = limpiarTextoJson(item.titulo);
-        if (!titulo) continue;
+        for (const item of cursos) {
+          const titulo = limpiarTextoJson(item.titulo);
+          if (!titulo) continue;
 
-        const cursoId = normalizarUuid(item.curso_id);
-        const tipoNorm = normalizarTipo(item.tipo) || 'Curso';
-        const clave = limpiarTextoJson(item.clave);
-        const slugBase = item.slug ? generarSlug(item.slug) : generarSlug(titulo);
-        const jsonId = normalizarNumero(item.json_id, null);
-        const slugFinal = slugBase || (jsonId ? `${generarSlug(titulo)}-${jsonId}` : `${generarSlug(titulo)}-${Date.now().toString().slice(-4)}`);
-        const modalidad = limpiarTextoJson(item.modalidad) || 'Mixta';
-        const horasNum = normalizarNumero(item.duracion_horas, null) ?? extraerHoras(item.horas_texto);
-        const duracionTexto = limpiarTextoJson(item.duracion_texto);
-        const precios = resolverMatrizPrecios(item, null);
-        const moneda = limpiarTextoJson(item.moneda)?.toUpperCase() || 'MXN';
-        const imagenUrl = limpiarTextoJson(item.imagen_url);
-        const instructorNombre = limpiarTextoJson(item.instructor_nombre);
-        const cupoMaximo = normalizarNumero(item.cupo_maximo, null);
-        const fechaInicio = normalizarFecha(item.fecha_inicio);
-        const fechaFin = normalizarFecha(item.fecha_fin);
-        const destacado = normalizarBooleano(item.destacado, false);
-        const activo = normalizarBooleano(item.activo, true);
-        const createdAt = normalizarTimestamp(item.created_at);
-        const updatedAt = normalizarTimestamp(item.updated_at);
-        const nivelNorm = normalizarNivel(item.nivel, 'Foundation') || 'Foundation';
-        const metaObj = normalizarMeta(item.meta);
+          const cursoId = normalizarUuid(item.curso_id);
+          const tipoNorm = normalizarTipo(item.tipo) || 'Curso';
+          const clave = limpiarTextoJson(item.clave);
+          const slugBase = item.slug ? generarSlug(item.slug) : generarSlug(titulo);
+          const jsonId = normalizarNumero(item.json_id, null);
+          const slugFinal = slugBase || (jsonId ? `${generarSlug(titulo)}-${jsonId}` : `${generarSlug(titulo)}-${Date.now().toString().slice(-4)}`);
+          const modalidad = limpiarTextoJson(item.modalidad) || 'Mixta';
+          const horasNum = normalizarNumero(item.duracion_horas, null) ?? extraerHoras(item.horas_texto);
+          const duracionTexto = limpiarTextoJson(item.duracion_texto);
+          const precios = resolverMatrizPrecios(item, null);
+          const moneda = limpiarTextoJson(item.moneda)?.toUpperCase() || 'MXN';
+          const imagenUrl = limpiarTextoJson(item.imagen_url);
+          const instructorNombre = limpiarTextoJson(item.instructor_nombre);
+          const cupoMaximo = normalizarNumero(item.cupo_maximo, null);
+          const fechaInicio = normalizarFecha(item.fecha_inicio);
+          const fechaFin = normalizarFecha(item.fecha_fin);
+          const destacado = normalizarBooleano(item.destacado, false);
+          const activo = normalizarBooleano(item.activo, true);
+          const createdAt = normalizarTimestamp(item.created_at);
+          const updatedAt = normalizarTimestamp(item.updated_at);
+          const nivelNorm = normalizarNivel(item.nivel, 'Foundation') || 'Foundation';
+          const metaObj = normalizarMeta(item.meta);
 
-        let rows = [];
-        if (cursoId) {
-          const resUpsertUuid = await client.query(
-            `INSERT INTO public.cursos_diplomados (
-               curso_id, tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
-               precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
-               destacado, activo, created_at, updated_at, nivel,
-               precio_autodidacta, precio_1x1, precio_grupal, json_id,
-               catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
-               perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
-               certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
-               imagen, imagen2, url, descripcion_larga, meta
-             )
-             VALUES (
-               $1::uuid, $2, $3, $4, $5, $6, $7::numeric, $8,
-               $9::numeric, $10, $11, $12, $13::int, $14::date, $15::date,
-               $16::boolean, $17::boolean, COALESCE($18::timestamptz, NOW()), COALESCE($19::timestamptz, NOW()), $20,
-               $21::numeric, $22::numeric, $23::numeric, $24::int,
-               $25, $26, $27, $28, $29, $30,
-               $31, $32, $33, $34, $35, $36,
-               $37, $38, $39, $40, $41, $42,
-               $43, $44, $45, $46, $47::jsonb
-             )
-             ON CONFLICT (curso_id)
-             DO UPDATE SET
-               tipo = EXCLUDED.tipo,
-               clave = EXCLUDED.clave,
-               titulo = EXCLUDED.titulo,
-               slug = EXCLUDED.slug,
-               modalidad = EXCLUDED.modalidad,
-               duracion_horas = EXCLUDED.duracion_horas,
-               duracion_texto = EXCLUDED.duracion_texto,
-               precio = EXCLUDED.precio,
-               moneda = EXCLUDED.moneda,
-               imagen_url = EXCLUDED.imagen_url,
-               instructor_nombre = EXCLUDED.instructor_nombre,
-               cupo_maximo = EXCLUDED.cupo_maximo,
-               fecha_inicio = EXCLUDED.fecha_inicio,
-               fecha_fin = EXCLUDED.fecha_fin,
-               destacado = EXCLUDED.destacado,
-               activo = EXCLUDED.activo,
-               updated_at = COALESCE(EXCLUDED.updated_at, NOW()),
-               nivel = EXCLUDED.nivel,
-               precio_autodidacta = EXCLUDED.precio_autodidacta,
-               precio_1x1 = EXCLUDED.precio_1x1,
-               precio_grupal = EXCLUDED.precio_grupal,
-               json_id = EXCLUDED.json_id,
-               catalogo = EXCLUDED.catalogo,
-               main_content = EXCLUDED.main_content,
-               introduccion = EXCLUDED.introduccion,
-               estructura = EXCLUDED.estructura,
-               aprendizajes = EXCLUDED.aprendizajes,
-               metodologia = EXCLUDED.metodologia,
-               perfil_participante = EXCLUDED.perfil_participante,
-               faq = EXCLUDED.faq,
-               fecha_texto = EXCLUDED.fecha_texto,
-               meses_texto = EXCLUDED.meses_texto,
-               horas_texto = EXCLUDED.horas_texto,
-               clases_texto = EXCLUDED.clases_texto,
-               certificado = EXCLUDED.certificado,
-               dc3 = EXCLUDED.dc3,
-               docente = EXCLUDED.docente,
-               foto_docente = EXCLUDED.foto_docente,
-               url_docente = EXCLUDED.url_docente,
-               descripcion_docente = EXCLUDED.descripcion_docente,
-               imagen = EXCLUDED.imagen,
-               imagen2 = EXCLUDED.imagen2,
-               url = EXCLUDED.url,
-               descripcion_larga = EXCLUDED.descripcion_larga,
-               meta = EXCLUDED.meta
-             RETURNING *`,
-            [
-              cursoId, tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
-              precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
-              destacado, activo, createdAt, updatedAt, nivelNorm,
-              precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
-              limpiarTextoJson(item.catalogo),
-              limpiarTextoJson(item.main_content),
-              limpiarTextoJson(item.introduccion),
-              limpiarTextoJson(item.estructura),
-              limpiarTextoJson(item.aprendizajes),
-              limpiarTextoJson(item.metodologia),
-              limpiarTextoJson(item.perfil_participante),
-              limpiarTextoJson(item.faq),
-              limpiarTextoJson(item.fecha_texto),
-              limpiarTextoJson(item.meses_texto),
-              limpiarTextoJson(item.horas_texto),
-              limpiarTextoJson(item.clases_texto),
-              limpiarTextoJson(item.certificado),
-              limpiarTextoJson(item.dc3),
-              limpiarTextoJson(item.docente),
-              limpiarTextoJson(item.foto_docente),
-              limpiarTextoJson(item.url_docente),
-              limpiarTextoJson(item.descripcion_docente),
-              limpiarTextoJson(item.imagen),
-              limpiarTextoJson(item.imagen2),
-              limpiarTextoJson(item.url),
-              limpiarTextoJson(item.descripcion_larga),
-              JSON.stringify(metaObj)
-            ]
-          );
-          rows = resUpsertUuid.rows;
-        } else {
-          const resInsert = await client.query(
-            `INSERT INTO public.cursos_diplomados (
-               tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
-               precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
-               destacado, activo, created_at, updated_at, nivel,
-               precio_autodidacta, precio_1x1, precio_grupal, json_id,
-               catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
-               perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
-               certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
-               imagen, imagen2, url, descripcion_larga, meta
-             )
-             VALUES (
-               $1, $2, $3, $4, $5, $6::numeric, $7,
-               $8::numeric, $9, $10, $11, $12::int, $13::date, $14::date,
-               $15::boolean, $16::boolean, COALESCE($17::timestamptz, NOW()), COALESCE($18::timestamptz, NOW()), $19,
-               $20::numeric, $21::numeric, $22::numeric, $23::int,
-               $24, $25, $26, $27, $28, $29,
-               $30, $31, $32, $33, $34, $35,
-               $36, $37, $38, $39, $40, $41,
-               $42, $43, $44, $45, $46::jsonb
-             )
-             RETURNING *`,
-            [
-              tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
-              precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
-              destacado, activo, createdAt, updatedAt, nivelNorm,
-              precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
-              limpiarTextoJson(item.catalogo),
-              limpiarTextoJson(item.main_content),
-              limpiarTextoJson(item.introduccion),
-              limpiarTextoJson(item.estructura),
-              limpiarTextoJson(item.aprendizajes),
-              limpiarTextoJson(item.metodologia),
-              limpiarTextoJson(item.perfil_participante),
-              limpiarTextoJson(item.faq),
-              limpiarTextoJson(item.fecha_texto),
-              limpiarTextoJson(item.meses_texto),
-              limpiarTextoJson(item.horas_texto),
-              limpiarTextoJson(item.clases_texto),
-              limpiarTextoJson(item.certificado),
-              limpiarTextoJson(item.dc3),
-              limpiarTextoJson(item.docente),
-              limpiarTextoJson(item.foto_docente),
-              limpiarTextoJson(item.url_docente),
-              limpiarTextoJson(item.descripcion_docente),
-              limpiarTextoJson(item.imagen),
-              limpiarTextoJson(item.imagen2),
-              limpiarTextoJson(item.url),
-              limpiarTextoJson(item.descripcion_larga),
-              JSON.stringify(metaObj)
-            ]
-          );
-          rows = resInsert.rows;
+          let rows = [];
+          if (cursoId) {
+            const resUpsertUuid = await client.query(
+              `INSERT INTO public.cursos_diplomados (
+                 curso_id, tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
+                 precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+                 destacado, activo, created_at, updated_at, nivel,
+                 precio_autodidacta, precio_1x1, precio_grupal, json_id,
+                 catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
+                 perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
+                 certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
+                 imagen, imagen2, url, descripcion_larga, meta
+               )
+               VALUES (
+                 $1::uuid, $2, $3, $4, $5, $6, $7::numeric, $8,
+                 $9::numeric, $10, $11, $12, $13::int, $14::date, $15::date,
+                 $16::boolean, $17::boolean, COALESCE($18::timestamptz, NOW()), COALESCE($19::timestamptz, NOW()), $20,
+                 $21::numeric, $22::numeric, $23::numeric, $24::int,
+                 $25, $26, $27, $28, $29, $30,
+                 $31, $32, $33, $34, $35, $36,
+                 $37, $38, $39, $40, $41, $42,
+                 $43, $44, $45, $46, $47::jsonb
+               )
+               ON CONFLICT (curso_id)
+               DO UPDATE SET
+                 tipo = EXCLUDED.tipo,
+                 clave = EXCLUDED.clave,
+                 titulo = EXCLUDED.titulo,
+                 slug = EXCLUDED.slug,
+                 modalidad = EXCLUDED.modalidad,
+                 duracion_horas = EXCLUDED.duracion_horas,
+                 duracion_texto = EXCLUDED.duracion_texto,
+                 precio = EXCLUDED.precio,
+                 moneda = EXCLUDED.moneda,
+                 imagen_url = EXCLUDED.imagen_url,
+                 instructor_nombre = EXCLUDED.instructor_nombre,
+                 cupo_maximo = EXCLUDED.cupo_maximo,
+                 fecha_inicio = EXCLUDED.fecha_inicio,
+                 fecha_fin = EXCLUDED.fecha_fin,
+                 destacado = EXCLUDED.destacado,
+                 activo = EXCLUDED.activo,
+                 updated_at = COALESCE(EXCLUDED.updated_at, NOW()),
+                 nivel = EXCLUDED.nivel,
+                 precio_autodidacta = EXCLUDED.precio_autodidacta,
+                 precio_1x1 = EXCLUDED.precio_1x1,
+                 precio_grupal = EXCLUDED.precio_grupal,
+                 json_id = EXCLUDED.json_id,
+                 catalogo = EXCLUDED.catalogo,
+                 main_content = EXCLUDED.main_content,
+                 introduccion = EXCLUDED.introduccion,
+                 estructura = EXCLUDED.estructura,
+                 aprendizajes = EXCLUDED.aprendizajes,
+                 metodologia = EXCLUDED.metodologia,
+                 perfil_participante = EXCLUDED.perfil_participante,
+                 faq = EXCLUDED.faq,
+                 fecha_texto = EXCLUDED.fecha_texto,
+                 meses_texto = EXCLUDED.meses_texto,
+                 horas_texto = EXCLUDED.horas_texto,
+                 clases_texto = EXCLUDED.clases_texto,
+                 certificado = EXCLUDED.certificado,
+                 dc3 = EXCLUDED.dc3,
+                 docente = EXCLUDED.docente,
+                 foto_docente = EXCLUDED.foto_docente,
+                 url_docente = EXCLUDED.url_docente,
+                 descripcion_docente = EXCLUDED.descripcion_docente,
+                 imagen = EXCLUDED.imagen,
+                 imagen2 = EXCLUDED.imagen2,
+                 url = EXCLUDED.url,
+                 descripcion_larga = EXCLUDED.descripcion_larga,
+                 meta = EXCLUDED.meta
+               RETURNING *`,
+              [
+                cursoId, tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
+                precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
+                destacado, activo, createdAt, updatedAt, nivelNorm,
+                precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
+                limpiarTextoJson(item.catalogo),
+                limpiarTextoJson(item.main_content),
+                limpiarTextoJson(item.introduccion),
+                limpiarTextoJson(item.estructura),
+                limpiarTextoJson(item.aprendizajes),
+                limpiarTextoJson(item.metodologia),
+                limpiarTextoJson(item.perfil_participante),
+                limpiarTextoJson(item.faq),
+                limpiarTextoJson(item.fecha_texto),
+                limpiarTextoJson(item.meses_texto),
+                limpiarTextoJson(item.horas_texto),
+                limpiarTextoJson(item.clases_texto),
+                limpiarTextoJson(item.certificado),
+                limpiarTextoJson(item.dc3),
+                limpiarTextoJson(item.docente),
+                limpiarTextoJson(item.foto_docente),
+                limpiarTextoJson(item.url_docente),
+                limpiarTextoJson(item.descripcion_docente),
+                limpiarTextoJson(item.imagen),
+                limpiarTextoJson(item.imagen2),
+                limpiarTextoJson(item.url),
+                limpiarTextoJson(item.descripcion_larga),
+                JSON.stringify(metaObj)
+              ]
+            );
+            rows = resUpsertUuid.rows;
+          } else {
+            const resInsert = await client.query(
+              `INSERT INTO public.cursos_diplomados (
+                 tipo, clave, titulo, slug, modalidad, duracion_horas, duracion_texto,
+                 precio, moneda, imagen_url, instructor_nombre, cupo_maximo, fecha_inicio, fecha_fin,
+                 destacado, activo, created_at, updated_at, nivel,
+                 precio_autodidacta, precio_1x1, precio_grupal, json_id,
+                 catalogo, main_content, introduccion, estructura, aprendizajes, metodologia,
+                 perfil_participante, faq, fecha_texto, meses_texto, horas_texto, clases_texto,
+                 certificado, dc3, docente, foto_docente, url_docente, descripcion_docente,
+                 imagen, imagen2, url, descripcion_larga, meta
+               )
+               VALUES (
+                 $1, $2, $3, $4, $5, $6::numeric, $7,
+                 $8::numeric, $9, $10, $11, $12::int, $13::date, $14::date,
+                 $15::boolean, $16::boolean, COALESCE($17::timestamptz, NOW()), COALESCE($18::timestamptz, NOW()), $19,
+                 $20::numeric, $21::numeric, $22::numeric, $23::int,
+                 $24, $25, $26, $27, $28, $29,
+                 $30, $31, $32, $33, $34, $35,
+                 $36, $37, $38, $39, $40, $41,
+                 $42, $43, $44, $45, $46::jsonb
+               )
+               RETURNING *`,
+              [
+                tipoNorm, clave, titulo, slugFinal, modalidad, horasNum, duracionTexto,
+                precios.precio, moneda, imagenUrl, instructorNombre, cupoMaximo, fechaInicio, fechaFin,
+                destacado, activo, createdAt, updatedAt, nivelNorm,
+                precios.precio_autodidacta, precios.precio_1x1, precios.precio_grupal, jsonId,
+                limpiarTextoJson(item.catalogo),
+                limpiarTextoJson(item.main_content),
+                limpiarTextoJson(item.introduccion),
+                limpiarTextoJson(item.estructura),
+                limpiarTextoJson(item.aprendizajes),
+                limpiarTextoJson(item.metodologia),
+                limpiarTextoJson(item.perfil_participante),
+                limpiarTextoJson(item.faq),
+                limpiarTextoJson(item.fecha_texto),
+                limpiarTextoJson(item.meses_texto),
+                limpiarTextoJson(item.horas_texto),
+                limpiarTextoJson(item.clases_texto),
+                limpiarTextoJson(item.certificado),
+                limpiarTextoJson(item.dc3),
+                limpiarTextoJson(item.docente),
+                limpiarTextoJson(item.foto_docente),
+                limpiarTextoJson(item.url_docente),
+                limpiarTextoJson(item.descripcion_docente),
+                limpiarTextoJson(item.imagen),
+                limpiarTextoJson(item.imagen2),
+                limpiarTextoJson(item.url),
+                limpiarTextoJson(item.descripcion_larga),
+                JSON.stringify(metaObj)
+              ]
+            );
+            rows = resInsert.rows;
+          }
+
+          if (rows.length) {
+            out.push(mapearRegistroAJsonStrict(rows[0]));
+          }
         }
+        return out;
+      });
 
-        if (rows.length) {
-          procesados.push(mapearRegistroAJsonStrict(rows[0]));
-        }
-      }
-
-      await client.query('COMMIT');
       return res.json({
         ok: true,
         total_procesados: procesados.length,
         data: procesados
       });
     } catch (err) {
-      await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 
@@ -890,12 +902,16 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
   // 1B-2. EXPORTAR SQL A DOS JSON SEPARADOS (FORMATO ESTRICTO DE BASE DE DATOS)
   async function generarArchivosJsonSeparados(req, res) {
+    const txCtx = resolverTxContext(req);
     try {
-      const { rows } = await pool.query(
-        `SELECT *
-         FROM public.cursos_diplomados
-         ORDER BY json_id ASC NULLS LAST, created_at ASC`
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT *
+           FROM public.cursos_diplomados
+           ORDER BY json_id ASC NULLS LAST, created_at ASC`
+        );
+        return result.rows;
+      });
 
       const diplomadosRows = rows.filter((r) => normalizarTipo(r.tipo) === 'Diplomado');
       const cursosRows = rows.filter((r) => {
@@ -952,7 +968,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         }
       });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 
@@ -1099,57 +1115,61 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     }
 
     const whereClause = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `SELECT
-           i.*,
-           c.tipo AS tipo_programa,
-           c.clave AS clave_programa,
-           c.titulo AS titulo_programa,
-           c.modalidad AS modalidad_programa,
-           c.nivel AS nivel_programa,
-           c.duracion_horas,
-           c.precio_autodidacta,
-           c.precio_1x1,
-           c.precio_grupal,
-           p.nombre,
-           p.apellido_paterno,
-           p.apellido_materno,
-           p.email_personal,
-           p.telefono_movil,
-           p.franquicia_id,
-           al.matricula,
-           COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado,
-           GREATEST(i.monto_neto - COALESCE(pg.total_pagado, 0), 0)::numeric(12,2) AS saldo_pendiente,
-           CASE
-             WHEN i.monto_neto <= 0 OR COALESCE(pg.total_pagado, 0) >= i.monto_neto THEN 'pagado'
-             WHEN COALESCE(pg.total_pagado, 0) > 0 THEN 'parcial'
-             ELSE 'pendiente'
-           END AS estatus_pago
-         FROM public.inscripciones_cursos_diplomados i
-         JOIN public.cursos_diplomados c ON c.curso_id = i.curso_id
-         JOIN public.personas p ON p.persona_id = i.persona_id
-         LEFT JOIN LATERAL (
-           SELECT alumno_id, matricula
-           FROM public.alumnos
-           WHERE persona_id = i.persona_id
-           ORDER BY created_at DESC
-           LIMIT 1
-         ) al ON TRUE
-         LEFT JOIN (
-           SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
-           FROM public.pagos_cursos_diplomados
-           GROUP BY inscripcion_cd_id
-         ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
-         ${whereClause}
-         ORDER BY i.created_at DESC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT
+             i.*,
+             c.tipo AS tipo_programa,
+             c.clave AS clave_programa,
+             c.titulo AS titulo_programa,
+             c.modalidad AS modalidad_programa,
+             c.nivel AS nivel_programa,
+             c.duracion_horas,
+             c.precio_autodidacta,
+             c.precio_1x1,
+             c.precio_grupal,
+             p.nombre,
+             p.apellido_paterno,
+             p.apellido_materno,
+             p.email_personal,
+             p.telefono_movil,
+             p.franquicia_id,
+             al.matricula,
+             COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado,
+             GREATEST(i.monto_neto - COALESCE(pg.total_pagado, 0), 0)::numeric(12,2) AS saldo_pendiente,
+             CASE
+               WHEN i.monto_neto <= 0 OR COALESCE(pg.total_pagado, 0) >= i.monto_neto THEN 'pagado'
+               WHEN COALESCE(pg.total_pagado, 0) > 0 THEN 'parcial'
+               ELSE 'pendiente'
+             END AS estatus_pago
+           FROM public.inscripciones_cursos_diplomados i
+           JOIN public.cursos_diplomados c ON c.curso_id = i.curso_id
+           JOIN public.personas p ON p.persona_id = i.persona_id
+           LEFT JOIN LATERAL (
+             SELECT alumno_id, matricula
+             FROM public.alumnos
+             WHERE persona_id = i.persona_id
+             ORDER BY created_at DESC
+             LIMIT 1
+           ) al ON TRUE
+           LEFT JOIN (
+             SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
+             FROM public.pagos_cursos_diplomados
+             GROUP BY inscripcion_cd_id
+           ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
+           ${whereClause}
+           ORDER BY i.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1160,96 +1180,158 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'curso_id válido es obligatorio' });
     }
 
-    const client = await pool.connect();
+    const utmSourceCapturado = limpiarCodigoReferido(
+      body.utm_source || body.codigo_referido || req.headers['x-referral-source']
+    );
+    const utmMediumCapturado = limpiarCodigoReferido(body.utm_medium);
+    const utmCampaignCapturado = limpiarCodigoReferido(body.utm_campaign);
+    const codigoAlianzaLimpio = extraerCodigoAlianzaCurso({
+      codigo_alianza: body.codigo_alianza,
+      codigo: body.codigo,
+      codigo_referido: body.codigo_referido,
+      utm_source: utmSourceCapturado
+    });
+    const slugFranquicia = textoOpcional(body.franquicia_slug || body.slug_franquicia);
+
+    let franquiciaIdResuelto = null;
     try {
-      await client.query('BEGIN');
-
-      const cursoRes = await client.query(
-        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid FOR UPDATE`,
-        [cursoId]
+      franquiciaIdResuelto = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        (client) =>
+          resolverFranquiciaDesdeRequest(client, req, {
+            codigoRaw: utmSourceCapturado || codigoAlianzaLimpio,
+            slugRaw: slugFranquicia
+          })
       );
-      if (!cursoRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Curso o diplomado no encontrado' });
-      }
-      const curso = cursoRes.rows[0];
-      if (!curso.activo) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ ok: false, error: 'El programa está inactivo y no admite inscripciones' });
-      }
+    } catch {
+      franquiciaIdResuelto = null;
+    }
 
-      const cupoMax = normalizarNumero(curso.cupo_maximo, null);
-      if (cupoMax !== null && cupoMax > 0) {
-        const countRes = await client.query(
-          `SELECT COUNT(*)::int AS total
-           FROM public.inscripciones_cursos_diplomados
-           WHERE curso_id = $1::uuid AND estatus <> 'baja'`,
+    const txCtx = resolverTxContext(req, franquiciaIdResuelto);
+
+    try {
+      const txResult = await withTenantTransaction(pool, txCtx, async (client) => {
+        const cursoRes = await client.query(
+          `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid FOR UPDATE`,
           [cursoId]
         );
-        if (countRes.rows[0].total >= cupoMax) {
-          await client.query('ROLLBACK');
-          return res.status(409).json({ ok: false, error: `Cupo máximo alcanzado (${cupoMax})` });
+        if (!cursoRes.rows.length) {
+          const err = new Error('Curso o diplomado no encontrado');
+          err.statusCode = 404;
+          throw err;
         }
-      }
-
-      const utmSourceCapturado = limpiarCodigoReferido(
-        body.utm_source || body.codigo_referido || req.headers['x-referral-source']
-      );
-      const utmMediumCapturado = limpiarCodigoReferido(body.utm_medium);
-      const utmCampaignCapturado = limpiarCodigoReferido(body.utm_campaign);
-      const codigoAlianzaLimpio = extraerCodigoAlianzaCurso({
-        codigo_alianza: body.codigo_alianza,
-        codigo: body.codigo,
-        codigo_referido: body.codigo_referido,
-        utm_source: utmSourceCapturado
-      });
-      const slugFranquicia = textoOpcional(body.franquicia_slug || body.slug_franquicia);
-      const franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
-        codigoRaw: utmSourceCapturado || codigoAlianzaLimpio,
-        slugRaw: slugFranquicia
-      });
-      
-
-      const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
-      let personaId = String(body.persona_id || '').trim();
-      let personaDatos = {
-        nombre: body.nombre ? String(body.nombre).trim() : null,
-        apellido_paterno: body.apellido_paterno ? String(body.apellido_paterno).trim() : null,
-        apellido_materno: body.apellido_materno ? String(body.apellido_materno).trim() : null,
-        email_personal: body.email_personal ? String(body.email_personal).trim().toLowerCase() : null
-      };
-
-      if (!personaId) {
-        const nombre = String(body.nombre || '').trim();
-        const apellidoPaterno = String(body.apellido_paterno || '').trim();
-        const apellidoMaterno = body.apellido_materno ? String(body.apellido_materno).trim() : null;
-        const emailPersonal = String(body.email_personal || '').trim().toLowerCase();
-        const telefonoMovil = body.telefono_movil ? String(body.telefono_movil).trim() : null;
-
-        if (!nombre || !apellidoPaterno || !emailPersonal) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            ok: false,
-            error: 'Selecciona una persona existente o captura nombre, apellido_paterno y email_personal'
-          });
+        const curso = cursoRes.rows[0];
+        if (!curso.activo) {
+          const err = new Error('El programa está inactivo y no admite inscripciones');
+          err.statusCode = 400;
+          throw err;
         }
 
-        const existingPer = await client.query(
-          `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal, utm_source
-           FROM public.personas
-           WHERE LOWER(email_personal) = $1
-           LIMIT 1`,
-          [emailPersonal]
-        );
+        const cupoMax = normalizarNumero(curso.cupo_maximo, null);
+        if (cupoMax !== null && cupoMax > 0) {
+          const countRes = await client.query(
+            `SELECT COUNT(*)::int AS total
+             FROM public.inscripciones_cursos_diplomados
+             WHERE curso_id = $1::uuid AND estatus <> 'baja'`,
+            [cursoId]
+          );
+          if (countRes.rows[0].total >= cupoMax) {
+            const err = new Error(`Cupo máximo alcanzado (${cupoMax})`);
+            err.statusCode = 409;
+            throw err;
+          }
+        }
 
-        if (existingPer.rows.length) {
-          const perRow = existingPer.rows[0];
-          personaId = perRow.persona_id;
+        const empresaActual = body.empresa_actual ? String(body.empresa_actual).trim() : null;
+        let personaId = String(body.persona_id || '').trim();
+        let personaDatos = {
+          nombre: body.nombre ? String(body.nombre).trim() : null,
+          apellido_paterno: body.apellido_paterno ? String(body.apellido_paterno).trim() : null,
+          apellido_materno: body.apellido_materno ? String(body.apellido_materno).trim() : null,
+          email_personal: body.email_personal ? String(body.email_personal).trim().toLowerCase() : null
+        };
+
+        if (!personaId) {
+          const nombre = String(body.nombre || '').trim();
+          const apellidoPaterno = String(body.apellido_paterno || '').trim();
+          const apellidoMaterno = body.apellido_materno ? String(body.apellido_materno).trim() : null;
+          const emailPersonal = String(body.email_personal || '').trim().toLowerCase();
+          const telefonoMovil = body.telefono_movil ? String(body.telefono_movil).trim() : null;
+
+          if (!nombre || !apellidoPaterno || !emailPersonal) {
+            const err = new Error('Selecciona una persona existente o captura nombre, apellido_paterno y email_personal');
+            err.statusCode = 400;
+            throw err;
+          }
+
+          const existingPer = await client.query(
+            `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal, utm_source
+             FROM public.personas
+             WHERE LOWER(email_personal) = $1
+             LIMIT 1`,
+            [emailPersonal]
+          );
+
+          if (existingPer.rows.length) {
+            const perRow = existingPer.rows[0];
+            personaId = perRow.persona_id;
+            personaDatos = {
+              nombre: perRow.nombre || nombre,
+              apellido_paterno: perRow.apellido_paterno || apellidoPaterno,
+              apellido_materno: perRow.apellido_materno || apellidoMaterno,
+              email_personal: perRow.email_personal || emailPersonal
+            };
+            if (utmSourceCapturado || franquiciaIdResuelto) {
+              await client.query(
+                `UPDATE public.personas
+                 SET utm_source = COALESCE(utm_source, $1),
+                     franquicia_id = COALESCE(franquicia_id, $2::uuid)
+                 WHERE persona_id = $3::uuid`,
+                [utmSourceCapturado, franquiciaIdResuelto, personaId]
+              );
+            }
+          } else {
+            const newPer = await client.query(
+              `INSERT INTO public.personas (
+                 nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, utm_source, franquicia_id
+               )
+               VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)
+               RETURNING persona_id, nombre, apellido_paterno, apellido_materno, email_personal`,
+              [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, utmSourceCapturado, franquiciaIdResuelto]
+            );
+            const perRow = newPer.rows[0];
+            personaId = perRow.persona_id;
+            personaDatos = {
+              nombre: perRow.nombre,
+              apellido_paterno: perRow.apellido_paterno,
+              apellido_materno: perRow.apellido_materno,
+              email_personal: perRow.email_personal
+            };
+          }
+        } else if (!UUID_REGEX.test(personaId)) {
+          const err = new Error('persona_id inválido');
+          err.statusCode = 400;
+          throw err;
+        } else {
+          const perById = await client.query(
+            `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal
+             FROM public.personas
+             WHERE persona_id = $1::uuid
+             LIMIT 1`,
+            [personaId]
+          );
+          if (!perById.rows.length) {
+            const err = new Error('Persona no encontrada');
+            err.statusCode = 404;
+            throw err;
+          }
+          const perRow = perById.rows[0];
           personaDatos = {
-            nombre: perRow.nombre || nombre,
-            apellido_paterno: perRow.apellido_paterno || apellidoPaterno,
-            apellido_materno: perRow.apellido_materno || apellidoMaterno,
-            email_personal: perRow.email_personal || emailPersonal
+            nombre: perRow.nombre,
+            apellido_paterno: perRow.apellido_paterno,
+            apellido_materno: perRow.apellido_materno,
+            email_personal: perRow.email_personal
           };
           if (utmSourceCapturado || franquiciaIdResuelto) {
             await client.query(
@@ -1260,180 +1342,138 @@ module.exports = function createCursosDiplomadosRouter(pool) {
               [utmSourceCapturado, franquiciaIdResuelto, personaId]
             );
           }
-        } else {
-          const newPer = await client.query(
-            `INSERT INTO public.personas (
-               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil, utm_source, franquicia_id
-             )
-             VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)
-             RETURNING persona_id, nombre, apellido_paterno, apellido_materno, email_personal`,
-            [nombre, apellidoPaterno, apellidoMaterno, emailPersonal, telefonoMovil, utmSourceCapturado, franquiciaIdResuelto]
-          );
-          const perRow = newPer.rows[0];
-          personaId = perRow.persona_id;
-          personaDatos = {
-            nombre: perRow.nombre,
-            apellido_paterno: perRow.apellido_paterno,
-            apellido_materno: perRow.apellido_materno,
-            email_personal: perRow.email_personal
-          };
         }
-      } else if (!UUID_REGEX.test(personaId)) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ ok: false, error: 'persona_id inválido' });
-      } else {
-        const perById = await client.query(
-          `SELECT persona_id, nombre, apellido_paterno, apellido_materno, email_personal
-           FROM public.personas
-           WHERE persona_id = $1::uuid
-           LIMIT 1`,
+
+        const alumRes = await client.query(
+          `SELECT alumno_id FROM public.alumnos WHERE persona_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
           [personaId]
         );
-        if (!perById.rows.length) {
-          await client.query('ROLLBACK');
-          return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-        }
-        const perRow = perById.rows[0];
-        personaDatos = {
-          nombre: perRow.nombre,
-          apellido_paterno: perRow.apellido_paterno,
-          apellido_materno: perRow.apellido_materno,
-          email_personal: perRow.email_personal
-        };
-        if (utmSourceCapturado || franquiciaIdResuelto) {
+        let alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
+        if (alumnoId && empresaActual) {
           await client.query(
-            `UPDATE public.personas
-             SET utm_source = COALESCE(utm_source, $1),
-                 franquicia_id = COALESCE(franquicia_id, $2::uuid)
-             WHERE persona_id = $3::uuid`,
-            [utmSourceCapturado, franquiciaIdResuelto, personaId]
+            `UPDATE public.alumnos
+             SET empresa_actual = COALESCE(empresa_actual, $1),
+                 updated_at = NOW()
+             WHERE alumno_id = $2::uuid`,
+            [empresaActual, alumnoId]
           );
         }
-      }
 
-      const alumRes = await client.query(
-        `SELECT alumno_id FROM public.alumnos WHERE persona_id = $1::uuid ORDER BY created_at DESC LIMIT 1`,
-        [personaId]
-      );
-      let alumnoId = alumRes.rows.length ? alumRes.rows[0].alumno_id : null;
-      if (alumnoId && empresaActual) {
-        await client.query(
-          `UPDATE public.alumnos
-           SET empresa_actual = COALESCE(empresa_actual, $1),
-               updated_at = NOW()
-           WHERE alumno_id = $2::uuid`,
-          [empresaActual, alumnoId]
-        );
-      }
-
-      const modalidadPrecio = String(body.modalidad_precio || body.tipo_precio || '').trim().toLowerCase();
-      let precioPorModalidad = Number(curso.precio || 0);
-      if (modalidadPrecio === 'autodidacta') {
-        precioPorModalidad = Number(curso.precio_autodidacta ?? curso.precio ?? 0);
-      } else if (modalidadPrecio === '1x1' || modalidadPrecio === 'uno_a_uno' || modalidadPrecio === '1_a_1') {
-        precioPorModalidad = Number(curso.precio_1x1 ?? curso.precio_autodidacta ?? curso.precio ?? 0);
-      } else if (modalidadPrecio === 'grupal') {
-        precioPorModalidad = Number(curso.precio_grupal ?? curso.precio_autodidacta ?? curso.precio ?? 0);
-      }
-
-      const costoPactado = normalizarNumero(body.costo_pactado, precioPorModalidad) ?? 0;
-      const descuentoAplicado = normalizarNumero(body.descuento_aplicado, 0) ?? 0;
-      const fechaInscripcion = normalizarFecha(body.fecha_inscripcion);
-      const folioInscripcion = generarFolio(
-        curso.tipo === 'Diplomado' ? 'DIP' : (curso.tipo === 'Mini Curso' ? 'MC' : 'CUR')
-      );
-
-      const inscRes = await client.query(
-        `INSERT INTO public.inscripciones_cursos_diplomados (
-           curso_id, persona_id, alumno_id, folio_inscripcion, fecha_inscripcion,
-           estatus, costo_pactado, descuento_aplicado, moneda, observaciones, utm_source
-         )
-         VALUES (
-           $1::uuid, $2::uuid, $3::uuid, $4, COALESCE($5::date, CURRENT_DATE),
-           'inscrito', $6::numeric, $7::numeric, $8, $9, $10
-         )
-         RETURNING *`,
-        [
-          cursoId,
-          personaId,
-          alumnoId,
-          folioInscripcion,
-          fechaInscripcion,
-          costoPactado,
-          descuentoAplicado,
-          curso.moneda || 'MXN',
-          (body.observaciones ?? body.notas) ? String(body.observaciones ?? body.notas).trim() : null,
-          utmSourceCapturado || codigoAlianzaLimpio
-        ]
-      );
-
-      const inscripcion = inscRes.rows[0];
-      let pagoInicial = null;
-
-      const montoInicial = normalizarNumero(body.pago_inicial, 0) ?? 0;
-      if (montoInicial > 0) {
-        if (montoInicial > Number(inscripcion.monto_neto)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({
-            ok: false,
-            error: `El pago inicial ($${montoInicial}) no puede superar el monto neto ($${inscripcion.monto_neto})`
-          });
+        const modalidadPrecio = String(body.modalidad_precio || body.tipo_precio || '').trim().toLowerCase();
+        let precioPorModalidad = Number(curso.precio || 0);
+        if (modalidadPrecio === 'autodidacta') {
+          precioPorModalidad = Number(curso.precio_autodidacta ?? curso.precio ?? 0);
+        } else if (modalidadPrecio === '1x1' || modalidadPrecio === 'uno_a_uno' || modalidadPrecio === '1_a_1') {
+          precioPorModalidad = Number(curso.precio_1x1 ?? curso.precio_autodidacta ?? curso.precio ?? 0);
+        } else if (modalidadPrecio === 'grupal') {
+          precioPorModalidad = Number(curso.precio_grupal ?? curso.precio_autodidacta ?? curso.precio ?? 0);
         }
 
-        const pagoRes = await client.query(
-          `INSERT INTO public.pagos_cursos_diplomados (
-             inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, notas
+        const costoPactado = normalizarNumero(body.costo_pactado, precioPorModalidad) ?? 0;
+        const descuentoAplicado = normalizarNumero(body.descuento_aplicado, 0) ?? 0;
+        const fechaInscripcion = normalizarFecha(body.fecha_inscripcion);
+        const folioInscripcion = generarFolio(
+          curso.tipo === 'Diplomado' ? 'DIP' : (curso.tipo === 'Mini Curso' ? 'MC' : 'CUR')
+        );
+
+        const inscRes = await client.query(
+          `INSERT INTO public.inscripciones_cursos_diplomados (
+             curso_id, persona_id, alumno_id, folio_inscripcion, fecha_inscripcion,
+             estatus, costo_pactado, descuento_aplicado, moneda, observaciones, utm_source
            )
-           VALUES ($1::uuid, $2::numeric, $3, $4, $5)
+           VALUES (
+             $1::uuid, $2::uuid, $3::uuid, $4, COALESCE($5::date, CURRENT_DATE),
+             'inscrito', $6::numeric, $7::numeric, $8, $9, $10
+           )
            RETURNING *`,
           [
-            inscripcion.inscripcion_cd_id,
-            montoInicial,
-            body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
-            body.referencia_pago ? String(body.referencia_pago).trim() : null,
-            'Pago inicial al inscribir'
+            cursoId,
+            personaId,
+            alumnoId,
+            folioInscripcion,
+            fechaInscripcion,
+            costoPactado,
+            descuentoAplicado,
+            curso.moneda || 'MXN',
+            (body.observaciones ?? body.notas) ? String(body.observaciones ?? body.notas).trim() : null,
+            utmSourceCapturado || codigoAlianzaLimpio
           ]
         );
-        pagoInicial = pagoRes.rows[0];
-      }
 
-      const nombreCompleto = [
-        personaDatos.nombre,
-        personaDatos.apellido_paterno,
-        personaDatos.apellido_materno
-      ]
-        .filter(Boolean)
-        .join(' ');
+        const inscripcion = inscRes.rows[0];
+        let pagoInicial = null;
 
-      const programaCodigo = curso.clave || curso.slug || String(curso.curso_id);
-      const referenciaParaAtribucion = utmSourceCapturado || codigoAlianzaLimpio;
+        const montoInicial = normalizarNumero(body.pago_inicial, 0) ?? 0;
+        if (montoInicial > 0) {
+          if (montoInicial > Number(inscripcion.monto_neto)) {
+            const err = new Error(`El pago inicial ($${montoInicial}) no puede superar el monto neto ($${inscripcion.monto_neto})`);
+            err.statusCode = 400;
+            throw err;
+          }
 
-      const atribucionAlianza = await registrarAtribucionAlianzaEnInscripcion(client, {
-        codigoReferido: referenciaParaAtribucion,
-        codigoAlianza: codigoAlianzaLimpio,
-        personaId,
-        alumnoId,
-        inscripcionCdId: inscripcion.inscripcion_cd_id,
-        correoProspecto: personaDatos.email_personal,
-        nombreProspecto: nombreCompleto || null,
-        programaCodigo,
-        utmSource: utmSourceCapturado || codigoAlianzaLimpio,
-        utmMedium: utmMediumCapturado,
-        utmCampaign: utmCampaignCapturado,
-        metadata: {
-          curso_id: curso.curso_id,
-          titulo_programa: curso.titulo,
-          tipo_programa: curso.tipo,
-          modalidad_precio: modalidadPrecio || 'base',
-          folio_inscripcion: folioInscripcion,
-          codigo_alianza: codigoAlianzaLimpio || null,
-          franquicia_id: franquiciaIdResuelto
+          const pagoRes = await client.query(
+            `INSERT INTO public.pagos_cursos_diplomados (
+               inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, notas
+             )
+             VALUES ($1::uuid, $2::numeric, $3, $4, $5)
+             RETURNING *`,
+            [
+              inscripcion.inscripcion_cd_id,
+              montoInicial,
+              body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
+              body.referencia_pago ? String(body.referencia_pago).trim() : null,
+              'Pago inicial al inscribir'
+            ]
+          );
+          pagoInicial = pagoRes.rows[0];
         }
+
+        const nombreCompleto = [
+          personaDatos.nombre,
+          personaDatos.apellido_paterno,
+          personaDatos.apellido_materno
+        ]
+          .filter(Boolean)
+          .join(' ');
+
+        const programaCodigo = curso.clave || curso.slug || String(curso.curso_id);
+        const referenciaParaAtribucion = utmSourceCapturado || codigoAlianzaLimpio;
+
+        const atribucionAlianza = await registrarAtribucionAlianzaEnInscripcion(client, {
+          codigoReferido: referenciaParaAtribucion,
+          codigoAlianza: codigoAlianzaLimpio,
+          personaId,
+          alumnoId,
+          inscripcionCdId: inscripcion.inscripcion_cd_id,
+          correoProspecto: personaDatos.email_personal,
+          nombreProspecto: nombreCompleto || null,
+          programaCodigo,
+          utmSource: utmSourceCapturado || codigoAlianzaLimpio,
+          utmMedium: utmMediumCapturado,
+          utmCampaign: utmCampaignCapturado,
+          metadata: {
+            curso_id: curso.curso_id,
+            titulo_programa: curso.titulo,
+            tipo_programa: curso.tipo,
+            modalidad_precio: modalidadPrecio || 'base',
+            folio_inscripcion: folioInscripcion,
+            codigo_alianza: codigoAlianzaLimpio || null,
+            franquicia_id: franquiciaIdResuelto
+          }
+        });
+
+        return {
+          curso,
+          inscripcion,
+          pagoInicial,
+          programaCodigo,
+          atribucionAlianza
+        };
       });
 
-      await client.query('COMMIT');
-
+      const { inscripcion, pagoInicial, programaCodigo, atribucionAlianza } = txResult;
       let alianzaEventosEncolados = false;
+
       if (codigoAlianzaLimpio) {
         try {
           const idInscripcionOpaco = String(inscripcion.inscripcion_cd_id);
@@ -1443,30 +1483,32 @@ module.exports = function createCursosDiplomadosRouter(pool) {
             : null;
           const cohorteValor = body.cohorte ? String(body.cohorte).trim() : null;
 
-          await pool.query(
-            `INSERT INTO public.alianza_codigos (
-               codigo, estado, escalon_aplicado, grupo_tamano, programa_codigo,
-               cohorte_codigo, inscripcion_ref_opaco, canjeado_en, updated_at
-             )
-             VALUES ($1, 'canjeado', $2::numeric, $3::int, $4, $5, $6, NOW(), NOW())
-             ON CONFLICT (codigo) DO UPDATE
-             SET estado = 'canjeado',
-                 escalon_aplicado = COALESCE(EXCLUDED.escalon_aplicado, public.alianza_codigos.escalon_aplicado),
-                 grupo_tamano = COALESCE(EXCLUDED.grupo_tamano, public.alianza_codigos.grupo_tamano),
-                 programa_codigo = COALESCE(EXCLUDED.programa_codigo, public.alianza_codigos.programa_codigo),
-                 cohorte_codigo = COALESCE(EXCLUDED.cohorte_codigo, public.alianza_codigos.cohorte_codigo),
-                 inscripcion_ref_opaco = EXCLUDED.inscripcion_ref_opaco,
-                 canjeado_en = COALESCE(public.alianza_codigos.canjeado_en, NOW()),
-                 updated_at = NOW()`,
-            [
-              codigoAlianzaLimpio,
-              escalonNum,
-              numGrupo,
-              programaCodigo,
-              cohorteValor,
-              idInscripcionOpaco
-            ]
-          );
+          await withTenantTransaction(pool, txCtx, async (client) => {
+            await client.query(
+              `INSERT INTO public.alianza_codigos (
+                 codigo, estado, escalon_aplicado, grupo_tamano, programa_codigo,
+                 cohorte_codigo, inscripcion_ref_opaco, canjeado_en, updated_at
+               )
+               VALUES ($1, 'canjeado', $2::numeric, $3::int, $4, $5, $6, NOW(), NOW())
+               ON CONFLICT (codigo) DO UPDATE
+               SET estado = 'canjeado',
+                   escalon_aplicado = COALESCE(EXCLUDED.escalon_aplicado, public.alianza_codigos.escalon_aplicado),
+                   grupo_tamano = COALESCE(EXCLUDED.grupo_tamano, public.alianza_codigos.grupo_tamano),
+                   programa_codigo = COALESCE(EXCLUDED.programa_codigo, public.alianza_codigos.programa_codigo),
+                   cohorte_codigo = COALESCE(EXCLUDED.cohorte_codigo, public.alianza_codigos.cohorte_codigo),
+                   inscripcion_ref_opaco = EXCLUDED.inscripcion_ref_opaco,
+                   canjeado_en = COALESCE(public.alianza_codigos.canjeado_en, NOW()),
+                   updated_at = NOW()`,
+              [
+                codigoAlianzaLimpio,
+                escalonNum,
+                numGrupo,
+                programaCodigo,
+                cohorteValor,
+                idInscripcionOpaco
+              ]
+            );
+          });
 
           await alianzaService.encolarEvento({
             idEvento: `canje-${idInscripcionOpaco}-${codigoAlianzaLimpio}`,
@@ -1506,16 +1548,19 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         alianza_eventos_encolados: alianzaEventosEncolados
       });
     } catch (err) {
-      await client.query('ROLLBACK');
       if (err.code === '23505') {
         return res.status(409).json({
           ok: false,
           error: 'Esta persona ya se encuentra inscrita en este curso o diplomado'
         });
       }
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({
+          ok: false,
+          error: 'Operación bloqueada por política RLS multi-tenant'
+        });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1537,63 +1582,71 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     const emitirConstancia =
       normalizarBooleano(body.emitir_constancia, false) || body.estatus === 'constancia_emitida';
 
+    const txCtx = resolverTxContext(req);
+
     try {
-      const { rows } = await pool.query(
-        `UPDATE public.inscripciones_cursos_diplomados
-         SET estatus = COALESCE($1, estatus),
-             porcentaje_asistencia = COALESCE($2::numeric, porcentaje_asistencia),
-             calificacion_final = COALESCE($3::numeric, calificacion_final),
-             descuento_aplicado = COALESCE($4::numeric, descuento_aplicado),
-             observaciones = COALESCE($5, observaciones),
-             folio_constancia = CASE
-               WHEN $6::boolean AND folio_constancia IS NULL THEN $7
-               ELSE folio_constancia
-             END,
-             fecha_constancia = CASE
-               WHEN $6::boolean AND fecha_constancia IS NULL THEN CURRENT_DATE
-               ELSE fecha_constancia
-             END,
-             updated_at = NOW()
-         WHERE inscripcion_cd_id = $8::uuid
-         RETURNING *`,
-        [
-          body.estatus || null,
-          normalizarNumero(body.porcentaje_asistencia, null),
-          normalizarNumero(body.calificacion_final, null),
-          normalizarNumero(body.descuento_aplicado, null),
-          body.observaciones !== undefined ? String(body.observaciones) : null,
-          emitirConstancia,
-          generarFolio('CONST'),
-          idLimpio
-        ]
-      );
+      const { actualizada, codigoInfo } = await withTenantTransaction(pool, txCtx, async (client) => {
+        const { rows } = await client.query(
+          `UPDATE public.inscripciones_cursos_diplomados
+           SET estatus = COALESCE($1, estatus),
+               porcentaje_asistencia = COALESCE($2::numeric, porcentaje_asistencia),
+               calificacion_final = COALESCE($3::numeric, calificacion_final),
+               descuento_aplicado = COALESCE($4::numeric, descuento_aplicado),
+               observaciones = COALESCE($5, observaciones),
+               folio_constancia = CASE
+                 WHEN $6::boolean AND folio_constancia IS NULL THEN $7
+                 ELSE folio_constancia
+               END,
+               fecha_constancia = CASE
+                 WHEN $6::boolean AND fecha_constancia IS NULL THEN CURRENT_DATE
+                 ELSE fecha_constancia
+               END,
+               updated_at = NOW()
+           WHERE inscripcion_cd_id = $8::uuid
+           RETURNING *`,
+          [
+            body.estatus || null,
+            normalizarNumero(body.porcentaje_asistencia, null),
+            normalizarNumero(body.calificacion_final, null),
+            normalizarNumero(body.descuento_aplicado, null),
+            body.observaciones !== undefined ? String(body.observaciones) : null,
+            emitirConstancia,
+            generarFolio('CONST'),
+            idLimpio
+          ]
+        );
 
-      if (!rows.length) {
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
+        if (!rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      const actualizada = rows[0];
+        const codInfo = body.estatus === 'baja'
+          ? await buscarCodigoAlianzaPorInscripcionCd(client, idLimpio)
+          : null;
+
+        return { actualizada: rows[0], codigoInfo: codInfo };
+      });
+
       let alianzaEventoEncolado = false;
 
-      if (body.estatus === 'baja') {
+      if (body.estatus === 'baja' && codigoInfo?.codigo) {
         try {
-          const codigoInfo = await buscarCodigoAlianzaPorInscripcionCd(pool, idLimpio);
-          if (codigoInfo?.codigo) {
-            const motivoCancelacion = textoOpcional(body.motivo) ||
-              textoOpcional(body.observaciones) ||
-              'baja_inscripcion';
+          const motivoCancelacion = textoOpcional(body.motivo) ||
+            textoOpcional(body.observaciones) ||
+            'baja_inscripcion';
 
-            await alianzaService.encolarEvento({
-              idEvento: `cancel-cd-${idLimpio}`,
-              tipo: 'inscripcion.cancelada',
-              codigo: codigoInfo.codigo,
-              datos: {
-                motivo: motivoCancelacion
-              }
-            });
-            await alianzaService.procesarColaPendientes(10);
-            alianzaEventoEncolado = true;
-          }
+          await alianzaService.encolarEvento({
+            idEvento: `cancel-cd-${idLimpio}`,
+            tipo: 'inscripcion.cancelada',
+            codigo: codigoInfo.codigo,
+            datos: {
+              motivo: motivoCancelacion
+            }
+          });
+          await alianzaService.procesarColaPendientes(10);
+          alianzaEventoEncolado = true;
         } catch (alianzaErr) {
           console.warn('Evento inscripcion.cancelada pendiente de reintento:', alianzaErr.message);
         }
@@ -1605,7 +1658,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
         alianza_evento_encolado: alianzaEventoEncolado
       });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1616,17 +1669,22 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'inscripcion_cd_id inválido' });
     }
 
+    const txCtx = resolverTxContext(req);
+
     try {
-      const { rows } = await pool.query(
-        `SELECT *
-         FROM public.pagos_cursos_diplomados
-         WHERE inscripcion_cd_id = $1::uuid
-         ORDER BY fecha_pago DESC, created_at DESC`,
-        [String(inscripcionCdId).trim()]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT *
+           FROM public.pagos_cursos_diplomados
+           WHERE inscripcion_cd_id = $1::uuid
+           ORDER BY fecha_pago DESC, created_at DESC`,
+          [String(inscripcionCdId).trim()]
+        );
+        return result.rows;
+      });
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1642,70 +1700,71 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'El monto_pagado debe ser mayor a 0' });
     }
 
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
+      const result = await withTenantTransaction(pool, txCtx, async (client) => {
+        const inscRes = await client.query(
+          `SELECT
+             i.*,
+             COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado
+           FROM public.inscripciones_cursos_diplomados i
+           LEFT JOIN (
+             SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
+             FROM public.pagos_cursos_diplomados
+             GROUP BY inscripcion_cd_id
+           ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
+           WHERE i.inscripcion_cd_id = $1::uuid
+           FOR UPDATE OF i`,
+          [String(inscripcionCdId).trim()]
+        );
 
-      const inscRes = await client.query(
-        `SELECT
-           i.*,
-           COALESCE(pg.total_pagado, 0)::numeric(12,2) AS total_pagado
-         FROM public.inscripciones_cursos_diplomados i
-         LEFT JOIN (
-           SELECT inscripcion_cd_id, SUM(monto_pagado) AS total_pagado
-           FROM public.pagos_cursos_diplomados
-           GROUP BY inscripcion_cd_id
-         ) pg ON pg.inscripcion_cd_id = i.inscripcion_cd_id
-         WHERE i.inscripcion_cd_id = $1::uuid
-         FOR UPDATE OF i`,
-        [String(inscripcionCdId).trim()]
-      );
+        if (!inscRes.rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      if (!inscRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
+        const insc = inscRes.rows[0];
+        const saldoPendiente = Math.max(Number(insc.monto_neto) - Number(insc.total_pagado), 0);
 
-      const insc = inscRes.rows[0];
-      const saldoPendiente = Math.max(Number(insc.monto_neto) - Number(insc.total_pagado), 0);
+        if (montoPagado > saldoPendiente + 0.009) {
+          const err = new Error(`El abono ($${montoPagado}) supera el saldo pendiente ($${saldoPendiente.toFixed(2)})`);
+          err.statusCode = 400;
+          throw err;
+        }
 
-      if (montoPagado > saldoPendiente + 0.009) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          ok: false,
-          error: `El abono ($${montoPagado}) supera el saldo pendiente ($${saldoPendiente.toFixed(2)})`
-        });
-      }
+        const pagoRes = await client.query(
+          `INSERT INTO public.pagos_cursos_diplomados (
+             inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, fecha_pago, notas
+           )
+           VALUES (
+             $1::uuid, $2::numeric, $3, $4, COALESCE($5::date, CURRENT_DATE), $6
+           )
+           RETURNING *`,
+          [
+            String(inscripcionCdId).trim(),
+            montoPagado,
+            body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
+            body.referencia_pago ? String(body.referencia_pago).trim() : null,
+            normalizarFecha(body.fecha_pago),
+            body.notas ? String(body.notas).trim() : null
+          ]
+        );
 
-      const pagoRes = await client.query(
-        `INSERT INTO public.pagos_cursos_diplomados (
-           inscripcion_cd_id, monto_pagado, metodo_pago, referencia_pago, fecha_pago, notas
-         )
-         VALUES (
-           $1::uuid, $2::numeric, $3, $4, COALESCE($5::date, CURRENT_DATE), $6
-         )
-         RETURNING *`,
-        [
-          String(inscripcionCdId).trim(),
-          montoPagado,
-          body.metodo_pago ? String(body.metodo_pago).trim() : 'transferencia',
-          body.referencia_pago ? String(body.referencia_pago).trim() : null,
-          normalizarFecha(body.fecha_pago),
-          body.notas ? String(body.notas).trim() : null
-        ]
-      );
+        return {
+          pago: pagoRes.rows[0],
+          saldo_restante: Math.max(saldoPendiente - montoPagado, 0)
+        };
+      });
 
-      await client.query('COMMIT');
       return res.status(201).json({
         ok: true,
-        data: pagoRes.rows[0],
-        saldo_restante: Math.max(saldoPendiente - montoPagado, 0)
+        data: result.pago,
+        saldo_restante: result.saldo_restante
       });
     } catch (err) {
-      await client.query('ROLLBACK');
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1716,11 +1775,16 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'ID inválido' });
     }
 
+    const txCtx = resolverTxContext(req, null, { allowPublicRead: true });
+
     try {
-      const { rows } = await pool.query(
-        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
-        [String(id).trim()]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
+          [String(id).trim()]
+        );
+        return result.rows;
+      });
       if (!rows.length) {
         return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
       }
@@ -1791,82 +1855,87 @@ module.exports = function createCursosDiplomadosRouter(pool) {
     const descripcionLargaFinal = textoOpcional(body.descripcion_larga);
     const metaFinal = normalizarMeta(body.meta);
 
+    const txCtx = resolverTxContext(req);
+
     try {
-      const { rows } = await pool.query(
-        `INSERT INTO public.cursos_diplomados (
-           tipo, clave, titulo, slug,
-           modalidad, nivel, duracion_horas, duracion_texto,
-           precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
-           imagen_url, imagen, imagen2, url,
-           instructor_nombre, docente, foto_docente, url_docente, descripcion_docente,
-           catalogo, main_content, introduccion, estructura, aprendizajes,
-           metodologia, perfil_participante, faq,
-           fecha_texto, meses_texto, horas_texto, clases_texto,
-           certificado, dc3, descripcion_larga, meta,
-           json_id, cupo_maximo, fecha_inicio, fecha_fin,
-           destacado, activo
-         )
-         VALUES (
-           $1, $2, $3, $4,
-           $5, $6, $7::numeric, $8,
-           $9::numeric, $10::numeric, $11::numeric, $12::numeric, $13,
-           $14, $15, $16, $17,
-           $18, $19, $20, $21, $22,
-           $23, $24, $25, $26, $27,
-           $28, $29, $30,
-           $31, $32, $33, $34,
-           $35, $36, $37, $38::jsonb,
-           $39::int, $40::int, $41::date, $42::date,
-           $43::boolean, $44::boolean
-         )
-         RETURNING *`,
-        [
-          tipoNorm,
-          textoOpcional(body.clave),
-          titulo,
-          slugFinal,
-          textoOpcional(body.modalidad) || 'Mixta',
-          nivelNorm,
-          normalizarNumero(body.duracion_horas, null),
-          textoOpcional(body.duracion_texto),
-          precios.precio,
-          precios.precio_autodidacta,
-          precios.precio_1x1,
-          precios.precio_grupal,
-          textoOpcional(body.moneda)?.toUpperCase() || 'MXN',
-          imagenUrlFinal,
-          imagenFinal,
-          imagen2Final,
-          urlFinal,
-          instructorNombreFinal,
-          docenteFinal,
-          fotoDocenteFinal,
-          urlDocenteFinal,
-          descripcionDocenteFinal,
-          catalogoFinal,
-          mainContentFinal,
-          introduccionFinal,
-          estructuraFinal,
-          aprendizajesFinal,
-          metodologiaFinal,
-          perfilParticipanteFinal,
-          faqFinal,
-          fechaTextoFinal,
-          mesesTextoFinal,
-          horasTextoFinal,
-          clasesTextoFinal,
-          certificadoFinal,
-          dc3Final,
-          descripcionLargaFinal,
-          JSON.stringify(metaFinal),
-          normalizarNumero(body.json_id, null),
-          normalizarNumero(body.cupo_maximo, null),
-          normalizarFecha(body.fecha_inicio),
-          normalizarFecha(body.fecha_fin),
-          destacadoFinal,
-          activoFinal
-        ]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `INSERT INTO public.cursos_diplomados (
+             tipo, clave, titulo, slug,
+             modalidad, nivel, duracion_horas, duracion_texto,
+             precio, precio_autodidacta, precio_1x1, precio_grupal, moneda,
+             imagen_url, imagen, imagen2, url,
+             instructor_nombre, docente, foto_docente, url_docente, descripcion_docente,
+             catalogo, main_content, introduccion, estructura, aprendizajes,
+             metodologia, perfil_participante, faq,
+             fecha_texto, meses_texto, horas_texto, clases_texto,
+             certificado, dc3, descripcion_larga, meta,
+             json_id, cupo_maximo, fecha_inicio, fecha_fin,
+             destacado, activo
+           )
+           VALUES (
+             $1, $2, $3, $4,
+             $5, $6, $7::numeric, $8,
+             $9::numeric, $10::numeric, $11::numeric, $12::numeric, $13,
+             $14, $15, $16, $17,
+             $18, $19, $20, $21, $22,
+             $23, $24, $25, $26, $27,
+             $28, $29, $30,
+             $31, $32, $33, $34,
+             $35, $36, $37, $38::jsonb,
+             $39::int, $40::int, $41::date, $42::date,
+             $43::boolean, $44::boolean
+           )
+           RETURNING *`,
+          [
+            tipoNorm,
+            textoOpcional(body.clave),
+            titulo,
+            slugFinal,
+            textoOpcional(body.modalidad) || 'Mixta',
+            nivelNorm,
+            normalizarNumero(body.duracion_horas, null),
+            textoOpcional(body.duracion_texto),
+            precios.precio,
+            precios.precio_autodidacta,
+            precios.precio_1x1,
+            precios.precio_grupal,
+            textoOpcional(body.moneda)?.toUpperCase() || 'MXN',
+            imagenUrlFinal,
+            imagenFinal,
+            imagen2Final,
+            urlFinal,
+            instructorNombreFinal,
+            docenteFinal,
+            fotoDocenteFinal,
+            urlDocenteFinal,
+            descripcionDocenteFinal,
+            catalogoFinal,
+            mainContentFinal,
+            introduccionFinal,
+            estructuraFinal,
+            aprendizajesFinal,
+            metodologiaFinal,
+            perfilParticipanteFinal,
+            faqFinal,
+            fechaTextoFinal,
+            mesesTextoFinal,
+            horasTextoFinal,
+            clasesTextoFinal,
+            certificadoFinal,
+            dc3Final,
+            descripcionLargaFinal,
+            JSON.stringify(metaFinal),
+            normalizarNumero(body.json_id, null),
+            normalizarNumero(body.cupo_maximo, null),
+            normalizarFecha(body.fecha_inicio),
+            normalizarFecha(body.fecha_fin),
+            destacadoFinal,
+            activoFinal
+          ]
+        );
+        return result.rows;
+      });
 
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
@@ -1876,7 +1945,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       if (err.code === '23514') {
         return res.status(400).json({ ok: false, error: 'Valor fuera de restricción en base de datos' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 
@@ -1914,157 +1983,163 @@ module.exports = function createCursosDiplomadosRouter(pool) {
 
     const activoNorm = normalizarBooleano(body.activo, null);
     const destacadoNorm = normalizarBooleano(body.destacado, null);
+    const txCtx = resolverTxContext(req);
 
     try {
-      const actualRes = await pool.query(
-        `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
-        [String(id).trim()]
-      );
-      if (!actualRes.rows.length) {
-        return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
-      }
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const actualRes = await client.query(
+          `SELECT * FROM public.cursos_diplomados WHERE curso_id = $1::uuid`,
+          [String(id).trim()]
+        );
+        if (!actualRes.rows.length) {
+          const err = new Error('Registro no encontrado');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      const existente = actualRes.rows[0];
-      const precios = resolverMatrizPrecios(body, existente);
+        const existente = actualRes.rows[0];
+        const precios = resolverMatrizPrecios(body, existente);
 
-      const resolverCampoTexto = (claves, fallbackExistente) => {
-        const encontrada = claves.find((k) => body[k] !== undefined);
-        if (!encontrada) return fallbackExistente ?? null;
-        return textoOpcional(body[encontrada]);
-      };
+        const resolverCampoTexto = (claves, fallbackExistente) => {
+          const encontrada = claves.find((k) => body[k] !== undefined);
+          if (!encontrada) return fallbackExistente ?? null;
+          return textoOpcional(body[encontrada]);
+        };
 
-      const imagenFinal = resolverCampoTexto(['imagen', 'imagen_url'], existente.imagen ?? existente.imagen_url);
-      const imagenUrlFinal = resolverCampoTexto(['imagen_url', 'imagen'], existente.imagen_url ?? existente.imagen);
-      const imagen2Final = resolverCampoTexto(['imagen2'], existente.imagen2);
-      const urlFinal = resolverCampoTexto(['url'], existente.url);
+        const imagenFinal = resolverCampoTexto(['imagen', 'imagen_url'], existente.imagen ?? existente.imagen_url);
+        const imagenUrlFinal = resolverCampoTexto(['imagen_url', 'imagen'], existente.imagen_url ?? existente.imagen);
+        const imagen2Final = resolverCampoTexto(['imagen2'], existente.imagen2);
+        const urlFinal = resolverCampoTexto(['url'], existente.url);
 
-      const docenteFinal = resolverCampoTexto(['docente', 'instructor_nombre'], existente.docente ?? existente.instructor_nombre);
-      const instructorNombreFinal = resolverCampoTexto(['instructor_nombre', 'docente'], existente.instructor_nombre ?? existente.docente);
-      const fotoDocenteFinal = resolverCampoTexto(['foto_docente'], existente.foto_docente);
-      const urlDocenteFinal = resolverCampoTexto(['url_docente'], existente.url_docente);
-      const descripcionDocenteFinal = resolverCampoTexto(['descripcion_docente'], existente.descripcion_docente);
+        const docenteFinal = resolverCampoTexto(['docente', 'instructor_nombre'], existente.docente ?? existente.instructor_nombre);
+        const instructorNombreFinal = resolverCampoTexto(['instructor_nombre', 'docente'], existente.instructor_nombre ?? existente.docente);
+        const fotoDocenteFinal = resolverCampoTexto(['foto_docente'], existente.foto_docente);
+        const urlDocenteFinal = resolverCampoTexto(['url_docente'], existente.url_docente);
+        const descripcionDocenteFinal = resolverCampoTexto(['descripcion_docente'], existente.descripcion_docente);
 
-      const catalogoFinal = resolverCampoTexto(['catalogo'], existente.catalogo);
-      const mainContentFinal = resolverCampoTexto(['main_content', 'mainContent'], existente.main_content);
-      const introduccionFinal = resolverCampoTexto(['introduccion', 'introducción'], existente.introduccion);
-      const estructuraFinal = resolverCampoTexto(['estructura'], existente.estructura);
-      const aprendizajesFinal = resolverCampoTexto(['aprendizajes'], existente.aprendizajes);
-      const metodologiaFinal = resolverCampoTexto(['metodologia', 'metodología'], existente.metodologia);
-      const perfilParticipanteFinal = resolverCampoTexto(['perfil_participante'], existente.perfil_participante);
-      const faqFinal = resolverCampoTexto(['faq'], existente.faq);
-      const fechaTextoFinal = resolverCampoTexto(['fecha_texto', 'fecha'], existente.fecha_texto);
-      const mesesTextoFinal = resolverCampoTexto(['meses_texto', 'meses'], existente.meses_texto);
-      const horasTextoFinal = resolverCampoTexto(['horas_texto', 'horas'], existente.horas_texto);
-      const clasesTextoFinal = resolverCampoTexto(['clases_texto', 'clases'], existente.clases_texto);
-      const certificadoFinal = resolverCampoTexto(['certificado'], existente.certificado);
-      const dc3Final = resolverCampoTexto(['dc3'], existente.dc3);
-      const descripcionLargaFinal = resolverCampoTexto(['descripcion_larga'], existente.descripcion_larga);
+        const catalogoFinal = resolverCampoTexto(['catalogo'], existente.catalogo);
+        const mainContentFinal = resolverCampoTexto(['main_content', 'mainContent'], existente.main_content);
+        const introduccionFinal = resolverCampoTexto(['introduccion', 'introducción'], existente.introduccion);
+        const estructuraFinal = resolverCampoTexto(['estructura'], existente.estructura);
+        const aprendizajesFinal = resolverCampoTexto(['aprendizajes'], existente.aprendizajes);
+        const metodologiaFinal = resolverCampoTexto(['metodologia', 'metodología'], existente.metodologia);
+        const perfilParticipanteFinal = resolverCampoTexto(['perfil_participante'], existente.perfil_participante);
+        const faqFinal = resolverCampoTexto(['faq'], existente.faq);
+        const fechaTextoFinal = resolverCampoTexto(['fecha_texto', 'fecha'], existente.fecha_texto);
+        const mesesTextoFinal = resolverCampoTexto(['meses_texto', 'meses'], existente.meses_texto);
+        const horasTextoFinal = resolverCampoTexto(['horas_texto', 'horas'], existente.horas_texto);
+        const clasesTextoFinal = resolverCampoTexto(['clases_texto', 'clases'], existente.clases_texto);
+        const certificadoFinal = resolverCampoTexto(['certificado'], existente.certificado);
+        const dc3Final = resolverCampoTexto(['dc3'], existente.dc3);
+        const descripcionLargaFinal = resolverCampoTexto(['descripcion_larga'], existente.descripcion_larga);
 
-      const metaFinal = body.meta !== undefined
-        ? normalizarMeta(body.meta)
-        : normalizarMeta(existente.meta);
+        const metaFinal = body.meta !== undefined
+          ? normalizarMeta(body.meta)
+          : normalizarMeta(existente.meta);
 
-      const jsonIdFinal = (body.json_id !== undefined || body.id !== undefined)
-        ? normalizarNumero(body.json_id ?? body.id, null)
-        : (existente.json_id ?? null);
+        const jsonIdFinal = (body.json_id !== undefined || body.id !== undefined)
+          ? normalizarNumero(body.json_id ?? body.id, null)
+          : (existente.json_id ?? null);
 
-      const { rows } = await pool.query(
-        `UPDATE public.cursos_diplomados
-         SET tipo = COALESCE($1, tipo),
-             clave = COALESCE($2, clave),
-             titulo = COALESCE(NULLIF($3, ''), titulo),
-             slug = COALESCE(NULLIF($4, ''), slug),
-             modalidad = COALESCE(NULLIF($5, ''), modalidad),
-             nivel = COALESCE($6, nivel),
-             duracion_horas = COALESCE($7::numeric, duracion_horas),
-             duracion_texto = COALESCE($8, duracion_texto),
-             precio = $9::numeric,
-             precio_autodidacta = $10::numeric,
-             precio_1x1 = $11::numeric,
-             precio_grupal = $12::numeric,
-             moneda = COALESCE(NULLIF($13, ''), moneda),
-             imagen_url = $14,
-             imagen = $15,
-             imagen2 = $16,
-             url = $17,
-             instructor_nombre = $18,
-             docente = $19,
-             foto_docente = $20,
-             url_docente = $21,
-             descripcion_docente = $22,
-             catalogo = $23,
-             main_content = $24,
-             introduccion = $25,
-             estructura = $26,
-             aprendizajes = $27,
-             metodologia = $28,
-             perfil_participante = $29,
-             faq = $30,
-             fecha_texto = $31,
-             meses_texto = $32,
-             horas_texto = $33,
-             clases_texto = $34,
-             certificado = $35,
-             dc3 = $36,
-             descripcion_larga = $37,
-             meta = $38::jsonb,
-             json_id = $39::int,
-             cupo_maximo = COALESCE($40::int, cupo_maximo),
-             fecha_inicio = COALESCE($41::date, fecha_inicio),
-             fecha_fin = COALESCE($42::date, fecha_fin),
-             destacado = COALESCE($43::boolean, destacado),
-             activo = COALESCE($44::boolean, activo),
-             updated_at = NOW()
-         WHERE curso_id = $45::uuid
-         RETURNING *`,
-        [
-          tipoNorm,
-          body.clave !== undefined ? textoOpcional(body.clave) : null,
-          body.titulo !== undefined && body.titulo !== null ? String(body.titulo).trim() : null,
-          body.slug !== undefined && body.slug !== null ? generarSlug(body.slug) : null,
-          body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
-          nivelNorm,
-          normalizarNumero(body.duracion_horas, null),
-          body.duracion_texto !== undefined ? textoOpcional(body.duracion_texto) : null,
-          precios.precio,
-          precios.precio_autodidacta,
-          precios.precio_1x1,
-          precios.precio_grupal,
-          body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
-          imagenUrlFinal,
-          imagenFinal,
-          imagen2Final,
-          urlFinal,
-          instructorNombreFinal,
-          docenteFinal,
-          fotoDocenteFinal,
-          urlDocenteFinal,
-          descripcionDocenteFinal,
-          catalogoFinal,
-          mainContentFinal,
-          introduccionFinal,
-          estructuraFinal,
-          aprendizajesFinal,
-          metodologiaFinal,
-          perfilParticipanteFinal,
-          faqFinal,
-          fechaTextoFinal,
-          mesesTextoFinal,
-          horasTextoFinal,
-          clasesTextoFinal,
-          certificadoFinal,
-          dc3Final,
-          descripcionLargaFinal,
-          JSON.stringify(metaFinal),
-          jsonIdFinal,
-          normalizarNumero(body.cupo_maximo, null),
-          normalizarFecha(body.fecha_inicio),
-          normalizarFecha(body.fecha_fin),
-          destacadoNorm,
-          activoNorm,
-          String(id).trim()
-        ]
-      );
+        const result = await client.query(
+          `UPDATE public.cursos_diplomados
+           SET tipo = COALESCE($1, tipo),
+               clave = COALESCE($2, clave),
+               titulo = COALESCE(NULLIF($3, ''), titulo),
+               slug = COALESCE(NULLIF($4, ''), slug),
+               modalidad = COALESCE(NULLIF($5, ''), modalidad),
+               nivel = COALESCE($6, nivel),
+               duracion_horas = COALESCE($7::numeric, duracion_horas),
+               duracion_texto = COALESCE($8, duracion_texto),
+               precio = $9::numeric,
+               precio_autodidacta = $10::numeric,
+               precio_1x1 = $11::numeric,
+               precio_grupal = $12::numeric,
+               moneda = COALESCE(NULLIF($13, ''), moneda),
+               imagen_url = $14,
+               imagen = $15,
+               imagen2 = $16,
+               url = $17,
+               instructor_nombre = $18,
+               docente = $19,
+               foto_docente = $20,
+               url_docente = $21,
+               descripcion_docente = $22,
+               catalogo = $23,
+               main_content = $24,
+               introduccion = $25,
+               estructura = $26,
+               aprendizajes = $27,
+               metodologia = $28,
+               perfil_participante = $29,
+               faq = $30,
+               fecha_texto = $31,
+               meses_texto = $32,
+               horas_texto = $33,
+               clases_texto = $34,
+               certificado = $35,
+               dc3 = $36,
+               descripcion_larga = $37,
+               meta = $38::jsonb,
+               json_id = $39::int,
+               cupo_maximo = COALESCE($40::int, cupo_maximo),
+               fecha_inicio = COALESCE($41::date, fecha_inicio),
+               fecha_fin = COALESCE($42::date, fecha_fin),
+               destacado = COALESCE($43::boolean, destacado),
+               activo = COALESCE($44::boolean, activo),
+               updated_at = NOW()
+           WHERE curso_id = $45::uuid
+           RETURNING *`,
+          [
+            tipoNorm,
+            body.clave !== undefined ? textoOpcional(body.clave) : null,
+            body.titulo !== undefined && body.titulo !== null ? String(body.titulo).trim() : null,
+            body.slug !== undefined && body.slug !== null ? generarSlug(body.slug) : null,
+            body.modalidad !== undefined && body.modalidad !== null ? String(body.modalidad).trim() : null,
+            nivelNorm,
+            normalizarNumero(body.duracion_horas, null),
+            body.duracion_texto !== undefined ? textoOpcional(body.duracion_texto) : null,
+            precios.precio,
+            precios.precio_autodidacta,
+            precios.precio_1x1,
+            precios.precio_grupal,
+            body.moneda !== undefined && body.moneda !== null ? String(body.moneda).trim().toUpperCase() : null,
+            imagenUrlFinal,
+            imagenFinal,
+            imagen2Final,
+            urlFinal,
+            instructorNombreFinal,
+            docenteFinal,
+            fotoDocenteFinal,
+            urlDocenteFinal,
+            descripcionDocenteFinal,
+            catalogoFinal,
+            mainContentFinal,
+            introduccionFinal,
+            estructuraFinal,
+            aprendizajesFinal,
+            metodologiaFinal,
+            perfilParticipanteFinal,
+            faqFinal,
+            fechaTextoFinal,
+            mesesTextoFinal,
+            horasTextoFinal,
+            clasesTextoFinal,
+            certificadoFinal,
+            dc3Final,
+            descripcionLargaFinal,
+            JSON.stringify(metaFinal),
+            jsonIdFinal,
+            normalizarNumero(body.cupo_maximo, null),
+            normalizarFecha(body.fecha_inicio),
+            normalizarFecha(body.fecha_fin),
+            destacadoNorm,
+            activoNorm,
+            String(id).trim()
+          ]
+        );
+        return result.rows;
+      });
 
       if (!rows.length) {
         return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
@@ -2074,7 +2149,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe un registro con esa clave o slug' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 
@@ -2089,13 +2164,18 @@ module.exports = function createCursosDiplomadosRouter(pool) {
       return res.status(400).json({ ok: false, error: 'ID inválido' });
     }
 
+    const txCtx = resolverTxContext(req);
+
     try {
-      const { rows } = await pool.query(
-        `DELETE FROM public.cursos_diplomados
-         WHERE curso_id = $1::uuid
-         RETURNING curso_id, titulo, tipo`,
-        [String(id).trim()]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `DELETE FROM public.cursos_diplomados
+           WHERE curso_id = $1::uuid
+           RETURNING curso_id, titulo, tipo`,
+          [String(id).trim()]
+        );
+        return result.rows;
+      });
 
       if (!rows.length) {
         return res.status(404).json({ ok: false, error: 'Registro no encontrado' });
@@ -2108,7 +2188,7 @@ module.exports = function createCursosDiplomadosRouter(pool) {
           error: 'No se puede eliminar porque ya tiene alumnos inscritos. Desactívalo en su lugar.'
         });
       }
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 

@@ -1,7 +1,10 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
+const {
+  withTenantTransaction,
+  assertValidUuid,
+} = require('../middleware/tenantContext');
 const { createResolverFranquiciaService } = require('../services/resolverFranquicia.service');
-
 const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
@@ -9,7 +12,6 @@ const {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ROLES_MATRICULABLES = new Set(['prospecto', 'aspirante', 'alumno', 'docente', 'administrativo', 'trabajador', 'asistente']);
-
 
 function esUuid(val) {
   return UUID_REGEX.test(String(val || '').trim());
@@ -50,6 +52,47 @@ function esTenantRestringido(req) {
   }
   const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
   return !scopes.includes('*');
+}
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+
+  return {
+    tenantId: null,
+    isMatrixAdmin: allowPublicRead,
+    failClosed: !allowPublicRead
+  };
 }
 
 function generarMatricula(prefijo = 'BBS') {
@@ -111,10 +154,6 @@ function validarRFC(rfc, tipoPersona) {
   return { ok: true, value: limpio };
 }
 
-/**
- * Extrae EXCLUSIVAMENTE un código único de alianza/canje (nunca usa utm_source).
- * Permite respaldo desde body.metadata si no viene en la raíz del body.
- */
 function extraerCodigoUnicoAlianza(body = {}) {
   const meta = body && typeof body.metadata === 'object' && body.metadata !== null
     ? body.metadata
@@ -555,7 +594,7 @@ function createPersonasRouter(pool) {
     }
   }
 
-  async function ejecutarMatriculaPersona(personaIdRaw, body = {}, res) {
+  async function ejecutarMatriculaPersona(personaIdRaw, body = {}, req, res) {
     const personaId = String(personaIdRaw || '').trim();
     if (!esUuid(personaId)) {
       return res.status(400).json({ ok: false, error: 'persona_id inválido' });
@@ -564,239 +603,246 @@ function createPersonasRouter(pool) {
     const planId = parseEnteroPositivo(body.plan_id);
     const cicloId = parseEnteroPositivo(body.ciclo_id ?? body.ciclo_ingreso_id);
     const inicializarExpediente = normalizarBooleano(body.inicializar_expediente, false);
+    const txCtx = resolverTxContext(req);
 
-    const client = await pool.connect();
     try {
-      await client.query('BEGIN');
+      const result = await withTenantTransaction(pool, txCtx, async (client) => {
+        const pRes = await client.query(
+          `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
+          [personaId]
+        );
+        if (!pRes.rows.length) {
+          const err = new Error('Persona no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      const pRes = await client.query(
-        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
-        [personaId]
-      );
-      if (!pRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-      }
+        const persona = pRes.rows[0];
+        const rolPersona = String(persona.rol_principal || 'prospecto').trim().toLowerCase();
+        const esMatriculable =
+          ROLES_MATRICULABLES.has(rolPersona) || rolPersona.startsWith('alumno_');
 
-      const persona = pRes.rows[0];
-      const rolPersona = String(persona.rol_principal || 'prospecto').trim().toLowerCase();
-      const esMatriculable =
-        ROLES_MATRICULABLES.has(rolPersona) || rolPersona.startsWith('alumno_');
+        if (!esMatriculable) {
+          const err = new Error('El rol de la persona no está autorizado para matricularse.');
+          err.statusCode = 409;
+          throw err;
+        }
 
-      if (!esMatriculable) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({
-          ok: false,
-          error: 'El rol de la persona no está autorizado para matricularse.'
+        if (planId) {
+          const planCheck = await client.query(
+            `SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1::int`,
+            [planId]
+          );
+          if (!planCheck.rowCount) {
+            const err = new Error(`El plan_id ${planId} no existe.`);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+
+        if (cicloId) {
+          const cicloCheck = await client.query(
+            `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
+            [cicloId]
+          );
+          if (!cicloCheck.rowCount) {
+            const err = new Error(`El ciclo_ingreso_id ${cicloId} no existe.`);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+
+        const franquiciaAlumno = persona.franquicia_id || txCtx.tenantId || null;
+
+        let alumno;
+        const aRes = await client.query(
+          `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
+          [personaId]
+        );
+
+        if (aRes.rows.length) {
+          alumno = aRes.rows[0];
+        } else {
+          const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
+          const insA = await client.query(
+            `INSERT INTO public.alumnos (
+               persona_id, matricula, grado_academico_previo, institucion_procedencia,
+               empresa_actual, puesto_actual, estatus_general, franquicia_id
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo', $7::uuid)
+             RETURNING *`,
+            [
+              personaId,
+              matricula,
+              limpiarTexto(body.grado_academico_previo, 120),
+              limpiarTexto(body.institucion_procedencia, 180),
+              limpiarTexto(body.empresa_actual, 180),
+              limpiarTexto(body.puesto_actual, 160),
+              franquiciaAlumno
+            ]
+          );
+          alumno = insA.rows[0];
+        }
+
+        await client.query(
+          `UPDATE public.personas
+           SET rol_principal = CASE WHEN rol_principal = 'docente' THEN 'alumno_docente' ELSE 'alumno' END,
+               updated_at = NOW()
+           WHERE persona_id = $1::uuid`,
+          [personaId]
+        );
+
+        let inscripcion = null;
+        if (planId) {
+          const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
+          const estatusInsc = limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
+          const insP = await client.query(
+            `INSERT INTO public.inscripciones_programa (
+               alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source, franquicia_id
+             )
+             VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6, $7::uuid)
+             ON CONFLICT (alumno_id, plan_id)
+             DO UPDATE SET
+               ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
+               generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
+               estatus = EXCLUDED.estatus,
+               utm_source = COALESCE(EXCLUDED.utm_source, public.inscripciones_programa.utm_source),
+               franquicia_id = COALESCE(public.inscripciones_programa.franquicia_id, EXCLUDED.franquicia_id),
+               updated_at = NOW()
+             RETURNING *`,
+            [
+              alumno.alumno_id,
+              planId,
+              cicloId,
+              generacion,
+              estatusInsc,
+              limpiarTexto(body.utm_source || body.codigo_referido, 120),
+              franquiciaAlumno
+            ]
+          );
+          inscripcion = insP.rows[0];
+
+          if (inicializarExpediente && inscripcion?.inscripcion_id) {
+            await inicializarExpedienteSeguro(client, inscripcion.inscripcion_id);
+          }
+        }
+
+        await registrarBitacora(client, {
+          accion: 'matricular_persona',
+          entidad: 'alumnos',
+          registroId: alumno.alumno_id,
+          usuarioActor: body.usuario_actor,
+          detalle: { persona_id: personaId, plan_id: planId, ciclo_id: cicloId, inscripcion_id: inscripcion?.inscripcion_id || null }
         });
-      }
 
-      if (planId) {
-        const planCheck = await client.query(
-          `SELECT plan_id FROM public.planes_estudio WHERE plan_id = $1::int`,
-          [planId]
-        );
-        if (!planCheck.rowCount) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ ok: false, error: `El plan_id ${planId} no existe.` });
-        }
-      }
-
-      if (cicloId) {
-        const cicloCheck = await client.query(
-          `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
-          [cicloId]
-        );
-        if (!cicloCheck.rowCount) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloId} no existe.` });
-        }
-      }
-
-      let alumno;
-      const aRes = await client.query(
-        `SELECT * FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
-        [personaId]
-      );
-
-      if (aRes.rows.length) {
-        alumno = aRes.rows[0];
-      } else {
-        const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
-        const insA = await client.query(
-          `INSERT INTO public.alumnos (
-             persona_id, matricula, grado_academico_previo, institucion_procedencia,
-             empresa_actual, puesto_actual, estatus_general
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo')
-           RETURNING *`,
-          [
-            personaId,
-            matricula,
-            limpiarTexto(body.grado_academico_previo, 120),
-            limpiarTexto(body.institucion_procedencia, 180),
-            limpiarTexto(body.empresa_actual, 180),
-            limpiarTexto(body.puesto_actual, 160)
-          ]
-        );
-        alumno = insA.rows[0];
-      }
-
-      await client.query(
-        `UPDATE public.personas
-         SET rol_principal = CASE WHEN rol_principal = 'docente' THEN 'alumno_docente' ELSE 'alumno' END,
-             updated_at = NOW()
-         WHERE persona_id = $1::uuid`,
-        [personaId]
-      );
-
-      let inscripcion = null;
-      if (planId) {
-        const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
-        const estatusInsc = limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
-        const insP = await client.query(
-          `INSERT INTO public.inscripciones_programa (
-             alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
-           )
-           VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6)
-           ON CONFLICT (alumno_id, plan_id)
-           DO UPDATE SET
-             ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
-             generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
-             estatus = EXCLUDED.estatus,
-             utm_source = COALESCE(EXCLUDED.utm_source, public.inscripciones_programa.utm_source),
-             updated_at = NOW()
-           RETURNING *`,
-          [
-            alumno.alumno_id,
-            planId,
-            cicloId,
-            generacion,
-            estatusInsc,
-            limpiarTexto(body.utm_source || body.codigo_referido, 120)
-          ]
-        );
-        inscripcion = insP.rows[0];
-
-        if (inicializarExpediente && inscripcion?.inscripcion_id) {
-          await inicializarExpedienteSeguro(client, inscripcion.inscripcion_id);
-        }
-      }
-
-      await registrarBitacora(client, {
-        accion: 'matricular_persona',
-        entidad: 'alumnos',
-        registroId: alumno.alumno_id,
-        usuarioActor: body.usuario_actor,
-        detalle: { persona_id: personaId, plan_id: planId, ciclo_id: cicloId, inscripcion_id: inscripcion?.inscripcion_id || null }
+        return { alumno, inscripcion };
       });
-
-      await client.query('COMMIT');
 
       return res.status(201).json({
         ok: true,
-        data: {
-          alumno,
-          inscripcion
-        }
+        data: result
       });
     } catch (err) {
-      await client.query('ROLLBACK');
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe un registro duplicado de matrícula o inscripción' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   }
 
-  router.get('/resumen', async (_req, res) => {
+  router.get('/resumen', async (req, res) => {
+    const txCtx = resolverTxContext(req);
     try {
-      const [personasRes, alumnosRes, docentesRes, insRes] = await Promise.all([
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_personas,
-            COUNT(*) FILTER (WHERE COALESCE(rol_principal, 'prospecto') = 'prospecto')::int AS total_prospectos
-          FROM public.personas
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_alumnos,
-            COUNT(*) FILTER (WHERE estatus_general = 'activo')::int AS alumnos_activos
-          FROM public.alumnos
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_docentes,
-            COUNT(*) FILTER (WHERE estatus = 'activo')::int AS docentes_activos
-          FROM public.docentes
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_inscripciones_programa,
-            COUNT(*) FILTER (WHERE estatus = 'activo')::int AS inscripciones_activas
-          FROM public.inscripciones_programa
-        `)
-      ]);
+      const data = await withTenantTransaction(pool, txCtx, async (client) => {
+        const [personasRes, alumnosRes, docentesRes, insRes] = await Promise.all([
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_personas,
+              COUNT(*) FILTER (WHERE COALESCE(rol_principal, 'prospecto') = 'prospecto')::int AS total_prospectos
+            FROM public.personas
+          `),
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_alumnos,
+              COUNT(*) FILTER (WHERE estatus_general = 'activo')::int AS alumnos_activos
+            FROM public.alumnos
+          `),
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_docentes,
+              COUNT(*) FILTER (WHERE estatus = 'activo')::int AS docentes_activos
+            FROM public.docentes
+          `),
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_inscripciones_programa,
+              COUNT(*) FILTER (WHERE estatus = 'activo')::int AS inscripciones_activas
+            FROM public.inscripciones_programa
+          `)
+        ]);
 
-      return res.json({
-        ok: true,
-        data: {
+        return {
           ...personasRes.rows[0],
           ...alumnosRes.rows[0],
           ...docentesRes.rows[0],
           ...insRes.rows[0]
-        }
+        };
       });
+
+      return res.json({ ok: true, data });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
-  router.get('/catalogo-inscripcion', async (_req, res) => {
+  router.get('/catalogo-inscripcion', async (req, res) => {
+    const txCtx = resolverTxContext(req, null, { allowPublicRead: true });
     try {
-      const [planesRes, ciclosRes] = await Promise.all([
-        pool.query(`
-          SELECT
-            pe.plan_id,
-            pe.rvoe_id,
-            pe.clave_plan,
-            pe.nombre_plan,
-            pe.total_creditos_requeridos,
-            pe.total_periodos,
-            pe.tipo_periodo,
-            pe.activo,
-            r.numero_acuerdo_rvoe,
-            r.modalidad,
-            pa.nombre_programa,
-            pa.nivel_educativo
-          FROM public.planes_estudio pe
-          LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
-          LEFT JOIN public.programas_academicos pa ON pa.programa_id = r.programa_id
-          WHERE pe.activo = TRUE
-          ORDER BY pe.nombre_plan ASC
-        `),
-        pool.query(`
-          SELECT
-            ciclo_id,
-            codigo_ciclo,
-            nombre_ciclo,
-            fecha_inicio,
-            fecha_fin,
-            activo
-          FROM public.ciclos_escolares
-          ORDER BY activo DESC, fecha_inicio DESC NULLS LAST, nombre_ciclo ASC
-        `)
-      ]);
+      const data = await withTenantTransaction(pool, txCtx, async (client) => {
+        const [planesRes, ciclosRes] = await Promise.all([
+          client.query(`
+            SELECT
+              pe.plan_id,
+              pe.rvoe_id,
+              pe.clave_plan,
+              pe.nombre_plan,
+              pe.total_creditos_requeridos,
+              pe.total_periodos,
+              pe.tipo_periodo,
+              pe.activo,
+              r.numero_acuerdo_rvoe,
+              r.modalidad,
+              pa.nombre_programa,
+              pa.nivel_educativo
+            FROM public.planes_estudio pe
+            LEFT JOIN public.rvoes r ON r.rvoe_id = pe.rvoe_id
+            LEFT JOIN public.programas_academicos pa ON pa.programa_id = r.programa_id
+            WHERE pe.activo = TRUE
+            ORDER BY pe.nombre_plan ASC
+          `),
+          client.query(`
+            SELECT
+              ciclo_id,
+              codigo_ciclo,
+              nombre_ciclo,
+              fecha_inicio,
+              fecha_fin,
+              activo
+            FROM public.ciclos_escolares
+            ORDER BY activo DESC, fecha_inicio DESC NULLS LAST, nombre_ciclo ASC
+          `)
+        ]);
 
-      return res.json({
-        ok: true,
-        data: {
+        return {
           planes: planesRes.rows,
           ciclos: ciclosRes.rows
-        }
+        };
       });
+
+      return res.json({ ok: true, data });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -807,14 +853,11 @@ function createPersonasRouter(pool) {
     const condiciones = [];
     const valores = [];
 
-    // Opcional: si hay personas con franquicia_id NULL y estás probando como admin,
-    // revisa si este bloque te está ocultando registros.
     if (esTenantRestringido(req)) {
       valores.push(req.tenant.franquicia_id);
       condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
     }
 
-    // Solo filtrar si realmente mandaron un rol específico (y NO 'todos' ni 'all')
     const rolFiltro = String(rol || '').trim().toLowerCase();
     if (rolFiltro && !['todos', 'all'].includes(rolFiltro)) {
       if (rolFiltro === 'prospecto') {
@@ -871,68 +914,70 @@ function createPersonasRouter(pool) {
     }
 
     const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
-    console.log('[GET /api/personas]', { query: req.query, where, valores });
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `SELECT DISTINCT ON (p.persona_id)
-           p.persona_id,
-           p.nombre,
-           p.apellido_paterno,
-           p.apellido_materno,
-           p.email_personal,
-           p.telefono_movil,
-           p.curp,
-           p.rfc,
-           p.tipo_persona,
-           p.pais_residencia,
-           p.estado_residencia,
-           p.ciudad_residencia,
-           p.fuente_origen,
-           p.utm_source,
-           p.franquicia_id,
-           p.hubspot_contact_id,
-           COALESCE(p.rol_principal, CASE
-             WHEN a.alumno_id IS NOT NULL AND d.docente_id IS NOT NULL THEN 'alumno_docente'
-             WHEN a.alumno_id IS NOT NULL THEN 'alumno'
-             WHEN d.docente_id IS NOT NULL THEN 'docente'
-             ELSE 'prospecto'
-           END) AS rol_principal,
-           p.notas,
-           p.created_at,
-           p.updated_at,
-           a.alumno_id,
-           a.matricula,
-           a.grado_academico_previo,
-           a.institucion_procedencia,
-           a.empresa_actual,
-           a.puesto_actual,
-           a.estatus_general AS estatus_alumno,
-           d.docente_id,
-           d.numero_empleado,
-           d.grado_academico AS grado_academico_docente,
-           d.especialidad,
-           d.tipo_contratacion,
-           d.estatus AS estatus_docente,
-           ip.inscripcion_id,
-           ip.estatus AS estatus_inscripcion,
-           pe.nombre_plan
-         FROM public.personas p
-         LEFT JOIN public.alumnos a ON a.persona_id = p.persona_id
-         LEFT JOIN public.docentes d ON d.persona_id = p.persona_id
-         LEFT JOIN public.inscripciones_programa ip ON ip.alumno_id = a.alumno_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         ${where}
-         ORDER BY p.persona_id, ip.fecha_inscripcion DESC NULLS LAST, p.created_at DESC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT DISTINCT ON (p.persona_id)
+             p.persona_id,
+             p.nombre,
+             p.apellido_paterno,
+             p.apellido_materno,
+             p.email_personal,
+             p.telefono_movil,
+             p.curp,
+             p.rfc,
+             p.tipo_persona,
+             p.pais_residencia,
+             p.estado_residencia,
+             p.ciudad_residencia,
+             p.fuente_origen,
+             p.utm_source,
+             p.franquicia_id,
+             p.hubspot_contact_id,
+             COALESCE(p.rol_principal, CASE
+               WHEN a.alumno_id IS NOT NULL AND d.docente_id IS NOT NULL THEN 'alumno_docente'
+               WHEN a.alumno_id IS NOT NULL THEN 'alumno'
+               WHEN d.docente_id IS NOT NULL THEN 'docente'
+               ELSE 'prospecto'
+             END) AS rol_principal,
+             p.notas,
+             p.created_at,
+             p.updated_at,
+             a.alumno_id,
+             a.matricula,
+             a.grado_academico_previo,
+             a.institucion_procedencia,
+             a.empresa_actual,
+             a.puesto_actual,
+             a.estatus_general AS estatus_alumno,
+             d.docente_id,
+             d.numero_empleado,
+             d.grado_academico AS grado_academico_docente,
+             d.especialidad,
+             d.tipo_contratacion,
+             d.estatus AS estatus_docente,
+             ip.inscripcion_id,
+             ip.estatus AS estatus_inscripcion,
+             pe.nombre_plan
+           FROM public.personas p
+           LEFT JOIN public.alumnos a ON a.persona_id = p.persona_id
+           LEFT JOIN public.docentes d ON d.persona_id = p.persona_id
+           LEFT JOIN public.inscripciones_programa ip ON ip.alumno_id = a.alumno_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           ${where}
+           ORDER BY p.persona_id, ip.fecha_inscripcion DESC NULLS LAST, p.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
-
 
   router.post('/', async (req, res) => {
     const body = req.body || {};
@@ -977,147 +1022,161 @@ function createPersonasRouter(pool) {
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
     const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
+    const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+    const utmSourceParaDb = utmSourceLimpio || null;
 
-    const client = await pool.connect();
+    let franquiciaIdResuelto = null;
     try {
-      await client.query('BEGIN');
-
-      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
-      const utmSourceParaDb = utmSourceLimpio || null;
-      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
-        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
-        slugRaw: slugFranquicia
-      });
-
-      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
-        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
-      }
-
-      const personaRes = await client.query(
-        `INSERT INTO public.personas (
-           nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-           curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-           fuente_origen, utm_source, rol_principal, notas, franquicia_id
-         )
-         VALUES (
-           $1, $2, $3, $4, $5,
-           $6, $7, $8, $9, $10, $11,
-           $12, $13, $14, $15, $16::uuid
-         )
-         RETURNING *`,
-        [
-          nombre,
-          apellidoPaterno,
-          limpiarTexto(body.apellido_materno, 120),
-          emailPersonal,
-          limpiarTexto(body.telefono_movil || body.telefono, 40),
-          limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-          rfcLimpio,
-          tipoPersonaLimpio,
-          limpiarTexto(body.pais_residencia, 80) || 'México',
-          limpiarTexto(body.estado_residencia, 100),
-          limpiarTexto(body.ciudad_residencia, 100),
-          limpiarTexto(body.fuente_origen, 80) || 'control_escolar',
-          utmSourceParaDb,
-          rolFinal,
-          limpiarTexto(body.notas, 1000),
-          franquiciaIdResuelto
-        ]
+      franquiciaIdResuelto = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        (client) =>
+          resolverFranquiciaDesdeRequest(client, req, {
+            codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+            slugRaw: slugFranquicia
+          })
       );
+    } catch {
+      franquiciaIdResuelto = null;
+    }
 
-      const persona = personaRes.rows[0];
-      let alumno = null;
-      let docente = null;
+    if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+      franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+    }
 
-      if (crearAlumno) {
-        const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
-        const alumnoRes = await client.query(
-          `INSERT INTO public.alumnos (
-             persona_id, matricula, grado_academico_previo, institucion_procedencia,
-             empresa_actual, puesto_actual, estatus_general
+    const txCtx = resolverTxContext(req, franquiciaIdResuelto);
+
+    try {
+      const txResult = await withTenantTransaction(pool, txCtx, async (client) => {
+        const personaRes = await client.query(
+          `INSERT INTO public.personas (
+             nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
+             curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
+             fuente_origen, utm_source, rol_principal, notas, franquicia_id
            )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)
+           VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, $8, $9, $10, $11,
+             $12, $13, $14, $15, $16::uuid
+           )
            RETURNING *`,
           [
-            persona.persona_id,
-            matricula,
-            limpiarTexto(body.grado_academico_previo, 120),
-            limpiarTexto(body.institucion_procedencia, 180),
-            limpiarTexto(body.empresa_actual, 180),
-            limpiarTexto(body.puesto_actual, 160),
-            limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo'
+            nombre,
+            apellidoPaterno,
+            limpiarTexto(body.apellido_materno, 120),
+            emailPersonal,
+            limpiarTexto(body.telefono_movil || body.telefono, 40),
+            limpiarTexto(body.curp, 25)?.toUpperCase() || null,
+            rfcLimpio,
+            tipoPersonaLimpio,
+            limpiarTexto(body.pais_residencia, 80) || 'México',
+            limpiarTexto(body.estado_residencia, 100),
+            limpiarTexto(body.ciudad_residencia, 100),
+            limpiarTexto(body.fuente_origen, 80) || 'control_escolar',
+            utmSourceParaDb,
+            rolFinal,
+            limpiarTexto(body.notas, 1000),
+            franquiciaIdResuelto
           ]
         );
-        alumno = alumnoRes.rows[0];
-      }
 
-      if (crearDocente) {
-        const numeroEmpleado = limpiarTexto(body.numero_empleado, 40) || generarNumeroEmpleado('DOC');
-        const docenteRes = await client.query(
-          `INSERT INTO public.docentes (
-             persona_id, numero_empleado, grado_academico, especialidad, tipo_contratacion, estatus
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6)
-           RETURNING *`,
-          [
-            persona.persona_id,
-            numeroEmpleado,
-            limpiarTexto(body.grado_academico || body.grado_academico_docente, 120),
-            limpiarTexto(body.especialidad, 180),
-            limpiarTexto(body.tipo_contratacion, 60) || 'asignatura',
-            limpiarTexto(body.estatus_docente || body.estatus, 30) || 'activo'
-          ]
-        );
-        docente = docenteRes.rows[0];
-      }
+        const persona = personaRes.rows[0];
+        let alumno = null;
+        let docente = null;
 
-      let atribucion = null;
-      if (codigoReferidoParaDb || utmSourceParaDb) {
-        atribucion = await registrarAtribucionSiAplica(client, {
-          codigoReferido: codigoReferidoParaDb,
-          codigoAlianza: codigoUnicoAlianza,
-          personaId: persona.persona_id,
-          prospectoId: persona.persona_id,
-          alumnoId: alumno?.alumno_id || null,
-          correoProspecto: emailPersonal,
-          nombreProspecto: `${nombre} ${apellidoPaterno}`,
-          origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
-          utmSource: utmSourceParaDb,
-          utmMedium: body.utm_medium || 'control_escolar',
-          utmCampaign: body.utm_campaign || 'alta_persona'
-        });
-      }
-
-      let alianzaCodigoRow = null;
-      if (codigoUnicoAlianza) {
-        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
-          codigo: codigoUnicoAlianza,
-          estado: 'canjeado',
-          grupoTamano: body.numero_personas_grupo || 1,
-          inscripcionRefOpaco: persona.persona_id
-        });
-      }
-
-      await registrarBitacora(client, {
-        accion: 'crear_persona',
-        entidad: 'personas',
-        registroId: persona.persona_id,
-        usuarioActor: body.usuario_actor,
-        detalle: {
-          rol_principal: rolFinal,
-          franquicia_id: franquiciaIdResuelto,
-          alumno_id: alumno?.alumno_id || null,
-          docente_id: docente?.docente_id || null,
-          atribucion_id: atribucion?.atribucion_id || null,
-          codigo_alianza: codigoUnicoAlianza || null,
-          codigo_referido: codigoReferidoParaDb || null,
-          utm_source: utmSourceParaDb || null
+        if (crearAlumno) {
+          const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
+          const alumnoRes = await client.query(
+            `INSERT INTO public.alumnos (
+               persona_id, matricula, grado_academico_previo, institucion_procedencia,
+               empresa_actual, puesto_actual, estatus_general, franquicia_id
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid)
+             RETURNING *`,
+            [
+              persona.persona_id,
+              matricula,
+              limpiarTexto(body.grado_academico_previo, 120),
+              limpiarTexto(body.institucion_procedencia, 180),
+              limpiarTexto(body.empresa_actual, 180),
+              limpiarTexto(body.puesto_actual, 160),
+              limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo',
+              franquiciaIdResuelto
+            ]
+          );
+          alumno = alumnoRes.rows[0];
         }
+
+        if (crearDocente) {
+          const numeroEmpleado = limpiarTexto(body.numero_empleado, 40) || generarNumeroEmpleado('DOC');
+          const docenteRes = await client.query(
+            `INSERT INTO public.docentes (
+               persona_id, numero_empleado, grado_academico, especialidad, tipo_contratacion, estatus
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, $6)
+             RETURNING *`,
+            [
+              persona.persona_id,
+              numeroEmpleado,
+              limpiarTexto(body.grado_academico || body.grado_academico_docente, 120),
+              limpiarTexto(body.especialidad, 180),
+              limpiarTexto(body.tipo_contratacion, 60) || 'asignatura',
+              limpiarTexto(body.estatus_docente || body.estatus, 30) || 'activo'
+            ]
+          );
+          docente = docenteRes.rows[0];
+        }
+
+        let atribucion = null;
+        if (codigoReferidoParaDb || utmSourceParaDb) {
+          atribucion = await registrarAtribucionSiAplica(client, {
+            codigoReferido: codigoReferidoParaDb,
+            codigoAlianza: codigoUnicoAlianza,
+            personaId: persona.persona_id,
+            prospectoId: persona.persona_id,
+            alumnoId: alumno?.alumno_id || null,
+            correoProspecto: emailPersonal,
+            nombreProspecto: `${nombre} ${apellidoPaterno}`,
+            origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
+            utmSource: utmSourceParaDb,
+            utmMedium: body.utm_medium || 'control_escolar',
+            utmCampaign: body.utm_campaign || 'alta_persona'
+          });
+        }
+
+        let alianzaCodigoRow = null;
+        if (codigoUnicoAlianza) {
+          alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+            codigo: codigoUnicoAlianza,
+            estado: 'canjeado',
+            grupoTamano: body.numero_personas_grupo || 1,
+            inscripcionRefOpaco: persona.persona_id
+          });
+        }
+
+        await registrarBitacora(client, {
+          accion: 'crear_persona',
+          entidad: 'personas',
+          registroId: persona.persona_id,
+          usuarioActor: body.usuario_actor,
+          detalle: {
+            rol_principal: rolFinal,
+            franquicia_id: franquiciaIdResuelto,
+            alumno_id: alumno?.alumno_id || null,
+            docente_id: docente?.docente_id || null,
+            atribucion_id: atribucion?.atribucion_id || null,
+            codigo_alianza: codigoUnicoAlianza || null,
+            codigo_referido: codigoReferidoParaDb || null,
+            utm_source: utmSourceParaDb || null
+          }
+        });
+
+        return { persona, alumno, docente, atribucion, alianzaCodigoRow };
       });
 
-      await client.query('COMMIT');
-
+      const { persona, alumno, docente, atribucion, alianzaCodigoRow } = txResult;
       let alianzaEventoEncolado = false;
+
       if (codigoUnicoAlianza) {
         try {
           await alianzaService.encolarEvento({
@@ -1154,7 +1213,6 @@ function createPersonasRouter(pool) {
         }
       });
     } catch (err) {
-      await client.query('ROLLBACK');
       console.error('Error en POST /api/personas:', err);
       if (err.code === '23505') {
         return res.status(409).json({
@@ -1162,9 +1220,13 @@ function createPersonasRouter(pool) {
           error: 'Ya existe un registro con ese correo, CURP, RFC, matrícula o número de empleado'
         });
       }
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({
+          ok: false,
+          error: 'Operación bloqueada por política RLS multi-tenant'
+        });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -1199,291 +1261,307 @@ function createPersonasRouter(pool) {
     const codigoReferidoLimpio = limpiarTexto(body.codigo_referido, 120);
     const codigoUnicoAlianza = extraerCodigoUnicoAlianza(body);
     const slugFranquicia = limpiarTexto(body.franquicia_slug || body.slug_franquicia, 120);
+    const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+    const utmSourceParaDb = utmSourceLimpio || null;
 
-    const client = await pool.connect();
-    let enTransaccion = false;
+    let franquiciaIdResuelto = null;
+    try {
+      franquiciaIdResuelto = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        (client) =>
+          resolverFranquiciaDesdeRequest(client, req, {
+            codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+            slugRaw: slugFranquicia
+          })
+      );
+    } catch {
+      franquiciaIdResuelto = null;
+    }
+
+    if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+      franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+    }
+
+    const txCtx = resolverTxContext(req, franquiciaIdResuelto);
 
     try {
-      await client.query('BEGIN');
-      enTransaccion = true;
-
-      const planRes = await client.query(
-        `SELECT plan_id, clave_plan, nombre_plan
-         FROM public.planes_estudio
-         WHERE plan_id = $1::int`,
-        [planId]
-      );
-
-      if (!planRes.rows.length) {
-        await client.query('ROLLBACK');
-        enTransaccion = false;
-        return res.status(404).json({ ok: false, error: 'Plan de estudios no encontrado' });
-      }
-
-      const plan = planRes.rows[0];
-
-      if (cicloId) {
-        const cicloCheck = await client.query(
-          `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
-          [cicloId]
+      const txResult = await withTenantTransaction(pool, txCtx, async (client) => {
+        const planRes = await client.query(
+          `SELECT plan_id, clave_plan, nombre_plan
+           FROM public.planes_estudio
+           WHERE plan_id = $1::int`,
+          [planId]
         );
-        if (!cicloCheck.rowCount) {
-          await client.query('ROLLBACK');
-          enTransaccion = false;
-          return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloId} no existe.` });
+
+        if (!planRes.rows.length) {
+          const err = new Error('Plan de estudios no encontrado');
+          err.statusCode = 404;
+          throw err;
         }
-      }
 
-      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
-      const utmSourceParaDb = utmSourceLimpio || null;
-      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
-        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
-        slugRaw: slugFranquicia
-      });
+        const plan = planRes.rows[0];
 
-      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
-        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
-      }
+        if (cicloId) {
+          const cicloCheck = await client.query(
+            `SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int`,
+            [cicloId]
+          );
+          if (!cicloCheck.rowCount) {
+            const err = new Error(`El ciclo_ingreso_id ${cicloId} no existe.`);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
 
-      let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
-      if (!personaId && emailPersonal) {
-        const existenteRes = await client.query(
-          `SELECT persona_id
-           FROM public.personas
-           WHERE LOWER(email_personal) = LOWER($1)
+        let personaId = esUuid(body.persona_id) ? String(body.persona_id).trim() : null;
+        if (!personaId && emailPersonal) {
+          const existenteRes = await client.query(
+            `SELECT persona_id
+             FROM public.personas
+             WHERE LOWER(email_personal) = LOWER($1)
+             LIMIT 1`,
+            [emailPersonal]
+          );
+          if (existenteRes.rows.length) {
+            personaId = existenteRes.rows[0].persona_id;
+          }
+        }
+
+        let persona;
+        if (personaId) {
+          const updPersona = await client.query(
+            `UPDATE public.personas
+             SET nombre = COALESCE($1, nombre),
+                 apellido_paterno = COALESCE($2, apellido_paterno),
+                 apellido_materno = COALESCE($3, apellido_materno),
+                 telefono_movil = COALESCE($4, telefono_movil),
+                 curp = COALESCE($5, curp),
+                 rfc = COALESCE($6, rfc),
+                 tipo_persona = COALESCE($7, tipo_persona),
+                 pais_residencia = COALESCE($8, pais_residencia),
+                 estado_residencia = COALESCE($9, estado_residencia),
+                 ciudad_residencia = COALESCE($10, ciudad_residencia),
+                 fuente_origen = COALESCE($11, fuente_origen),
+                 utm_source = COALESCE($12, utm_source),
+                 franquicia_id = COALESCE(franquicia_id, $13::uuid),
+                 rol_principal = 'alumno',
+                 notas = COALESCE($14, notas),
+                 updated_at = NOW()
+             WHERE persona_id = $15::uuid
+             RETURNING *`,
+            [
+              nombre,
+              apellidoPaterno,
+              limpiarTexto(body.apellido_materno, 120),
+              limpiarTexto(body.telefono_movil || body.telefono, 40),
+              limpiarTexto(body.curp, 25)?.toUpperCase() || null,
+              rfcLimpio,
+              tipoPersonaLimpio,
+              limpiarTexto(body.pais_residencia, 80) || 'México',
+              limpiarTexto(body.estado_residencia, 100),
+              limpiarTexto(body.ciudad_residencia, 100),
+              limpiarTexto(body.fuente_origen, 80),
+              utmSourceParaDb,
+              franquiciaIdResuelto,
+              limpiarTexto(body.notas, 1000),
+              personaId
+            ]
+          );
+          persona = updPersona.rows[0];
+        } else {
+          const insPersona = await client.query(
+            `INSERT INTO public.personas (
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
+               curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
+               fuente_origen, utm_source, rol_principal, notas, franquicia_id
+             )
+             VALUES (
+               $1, $2, $3, $4, $5,
+               $6, $7, $8, $9, $10, $11,
+               $12, $13, 'alumno', $14, $15::uuid
+             )
+             RETURNING *`,
+            [
+              nombre,
+              apellidoPaterno,
+              limpiarTexto(body.apellido_materno, 120),
+              emailPersonal,
+              limpiarTexto(body.telefono_movil || body.telefono, 40),
+              limpiarTexto(body.curp, 25)?.toUpperCase() || null,
+              rfcLimpio,
+              tipoPersonaLimpio || 'persona_fisica',
+              limpiarTexto(body.pais_residencia, 80) || 'México',
+              limpiarTexto(body.estado_residencia, 100),
+              limpiarTexto(body.ciudad_residencia, 100),
+              limpiarTexto(body.fuente_origen, 80) || 'inscripcion_control_escolar',
+              utmSourceParaDb,
+              limpiarTexto(body.notas, 1000),
+              franquiciaIdResuelto
+            ]
+          );
+          persona = insPersona.rows[0];
+        }
+
+        const franqEfectiva = persona.franquicia_id || franquiciaIdResuelto || null;
+
+        let alumno;
+        const alumnoExistente = await client.query(
+          `SELECT *
+           FROM public.alumnos
+           WHERE persona_id = $1::uuid
            LIMIT 1`,
-          [emailPersonal]
+          [persona.persona_id]
         );
-        if (existenteRes.rows.length) {
-          personaId = existenteRes.rows[0].persona_id;
+
+        if (alumnoExistente.rows.length) {
+          const updAlumno = await client.query(
+            `UPDATE public.alumnos
+             SET grado_academico_previo = COALESCE($1, grado_academico_previo),
+                 institucion_procedencia = COALESCE($2, institucion_procedencia),
+                 empresa_actual = COALESCE($3, empresa_actual),
+                 puesto_actual = COALESCE($4, puesto_actual),
+                 estatus_general = COALESCE($5, estatus_general),
+                 franquicia_id = COALESCE(franquicia_id, $6::uuid),
+                 updated_at = NOW()
+             WHERE alumno_id = $7::uuid
+             RETURNING *`,
+            [
+              limpiarTexto(body.grado_academico_previo, 120),
+              limpiarTexto(body.institucion_procedencia, 180),
+              limpiarTexto(body.empresa_actual, 180),
+              limpiarTexto(body.puesto_actual, 160),
+              limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo',
+              franqEfectiva,
+              alumnoExistente.rows[0].alumno_id
+            ]
+          );
+          alumno = updAlumno.rows[0];
+        } else {
+          const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
+          const insAlumno = await client.query(
+            `INSERT INTO public.alumnos (
+               persona_id, matricula, grado_academico_previo, institucion_procedencia,
+               empresa_actual, puesto_actual, estatus_general, franquicia_id
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::uuid)
+             RETURNING *`,
+            [
+              persona.persona_id,
+              matricula,
+              limpiarTexto(body.grado_academico_previo, 120),
+              limpiarTexto(body.institucion_procedencia, 180),
+              limpiarTexto(body.empresa_actual, 180),
+              limpiarTexto(body.puesto_actual, 160),
+              limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo',
+              franqEfectiva
+            ]
+          );
+          alumno = insAlumno.rows[0];
         }
-      }
 
-      let persona;
-      if (personaId) {
-        const updPersona = await client.query(
-          `UPDATE public.personas
-           SET nombre = COALESCE($1, nombre),
-               apellido_paterno = COALESCE($2, apellido_paterno),
-               apellido_materno = COALESCE($3, apellido_materno),
-               telefono_movil = COALESCE($4, telefono_movil),
-               curp = COALESCE($5, curp),
-               rfc = COALESCE($6, rfc),
-               tipo_persona = COALESCE($7, tipo_persona),
-               pais_residencia = COALESCE($8, pais_residencia),
-               estado_residencia = COALESCE($9, estado_residencia),
-               ciudad_residencia = COALESCE($10, ciudad_residencia),
-               fuente_origen = COALESCE($11, fuente_origen),
-               utm_source = COALESCE($12, utm_source),
-               franquicia_id = COALESCE(franquicia_id, $13::uuid),
-               rol_principal = 'alumno',
-               notas = COALESCE($14, notas),
-               updated_at = NOW()
-           WHERE persona_id = $15::uuid
+        const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
+        const estatusInscripcion =
+          limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
+
+        const insProgRes = await client.query(
+          `INSERT INTO public.inscripciones_programa (
+             alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source, franquicia_id
+           )
+           VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6, $7::uuid)
+           ON CONFLICT (alumno_id, plan_id)
+           DO UPDATE SET
+             ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
+             generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
+             estatus = EXCLUDED.estatus,
+             utm_source = COALESCE(EXCLUDED.utm_source, public.inscripciones_programa.utm_source),
+             franquicia_id = COALESCE(public.inscripciones_programa.franquicia_id, EXCLUDED.franquicia_id),
+             updated_at = NOW()
            RETURNING *`,
           [
-            nombre,
-            apellidoPaterno,
-            limpiarTexto(body.apellido_materno, 120),
-            limpiarTexto(body.telefono_movil || body.telefono, 40),
-            limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-            rfcLimpio,
-            tipoPersonaLimpio,
-            limpiarTexto(body.pais_residencia, 80) || 'México',
-            limpiarTexto(body.estado_residencia, 100),
-            limpiarTexto(body.ciudad_residencia, 100),
-            limpiarTexto(body.fuente_origen, 80),
+            alumno.alumno_id,
+            planId,
+            cicloId,
+            generacion,
+            estatusInscripcion,
             utmSourceParaDb,
-            franquiciaIdResuelto,
-            limpiarTexto(body.notas, 1000),
-            personaId
+            franqEfectiva
           ]
         );
-        persona = updPersona.rows[0];
-      } else {
-        const insPersona = await client.query(
-          `INSERT INTO public.personas (
-             nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-             curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-             fuente_origen, utm_source, rol_principal, notas, franquicia_id
-           )
-           VALUES (
-             $1, $2, $3, $4, $5,
-             $6, $7, $8, $9, $10, $11,
-             $12, $13, 'alumno', $14, $15::uuid
-           )
-           RETURNING *`,
-          [
-            nombre,
-            apellidoPaterno,
-            limpiarTexto(body.apellido_materno, 120),
-            emailPersonal,
-            limpiarTexto(body.telefono_movil || body.telefono, 40),
-            limpiarTexto(body.curp, 25)?.toUpperCase() || null,
-            rfcLimpio,
-            tipoPersonaLimpio || 'persona_fisica',
-            limpiarTexto(body.pais_residencia, 80) || 'México',
-            limpiarTexto(body.estado_residencia, 100),
-            limpiarTexto(body.ciudad_residencia, 100),
-            limpiarTexto(body.fuente_origen, 80) || 'inscripcion_control_escolar',
-            utmSourceParaDb,
-            limpiarTexto(body.notas, 1000),
-            franquiciaIdResuelto
-          ]
-        );
-        persona = insPersona.rows[0];
-      }
 
-      let alumno;
-      const alumnoExistente = await client.query(
-        `SELECT *
-         FROM public.alumnos
-         WHERE persona_id = $1::uuid
-         LIMIT 1`,
-        [persona.persona_id]
-      );
+        const inscripcion = insProgRes.rows[0];
 
-      if (alumnoExistente.rows.length) {
-        const updAlumno = await client.query(
-          `UPDATE public.alumnos
-           SET grado_academico_previo = COALESCE($1, grado_academico_previo),
-               institucion_procedencia = COALESCE($2, institucion_procedencia),
-               empresa_actual = COALESCE($3, empresa_actual),
-               puesto_actual = COALESCE($4, puesto_actual),
-               estatus_general = COALESCE($5, estatus_general),
-               updated_at = NOW()
-           WHERE alumno_id = $6::uuid
-           RETURNING *`,
-          [
-            limpiarTexto(body.grado_academico_previo, 120),
-            limpiarTexto(body.institucion_procedencia, 180),
-            limpiarTexto(body.empresa_actual, 180),
-            limpiarTexto(body.puesto_actual, 160),
-            limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo',
-            alumnoExistente.rows[0].alumno_id
-          ]
-        );
-        alumno = updAlumno.rows[0];
-      } else {
-        const matricula = limpiarTexto(body.matricula, 40) || generarMatricula('BBS');
-        const insAlumno = await client.query(
-          `INSERT INTO public.alumnos (
-             persona_id, matricula, grado_academico_previo, institucion_procedencia,
-             empresa_actual, puesto_actual, estatus_general
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)
-           RETURNING *`,
-          [
-            persona.persona_id,
-            matricula,
-            limpiarTexto(body.grado_academico_previo, 120),
-            limpiarTexto(body.institucion_procedencia, 180),
-            limpiarTexto(body.empresa_actual, 180),
-            limpiarTexto(body.puesto_actual, 160),
-            limpiarTexto(body.estatus_alumno || body.estatus_general, 30) || 'activo'
-          ]
-        );
-        alumno = insAlumno.rows[0];
-      }
-
-      const generacion = limpiarTexto(body.generacion || body.cohorte, 60) || `${new Date().getFullYear()}-1`;
-      const estatusInscripcion =
-        limpiarTexto(body.estatus_inscripcion || body.estatus, 30) || 'activo';
-
-      const insProgRes = await client.query(
-        `INSERT INTO public.inscripciones_programa (
-           alumno_id, plan_id, ciclo_ingreso_id, generacion, estatus, fecha_inscripcion, utm_source
-         )
-         VALUES ($1::uuid, $2::int, $3::int, $4, $5, CURRENT_DATE, $6)
-         ON CONFLICT (alumno_id, plan_id)
-         DO UPDATE SET
-           ciclo_ingreso_id = COALESCE(EXCLUDED.ciclo_ingreso_id, public.inscripciones_programa.ciclo_ingreso_id),
-           generacion = COALESCE(EXCLUDED.generacion, public.inscripciones_programa.generacion),
-           estatus = EXCLUDED.estatus,
-           utm_source = COALESCE(EXCLUDED.utm_source, public.inscripciones_programa.utm_source),
-           updated_at = NOW()
-         RETURNING *`,
-        [
-          alumno.alumno_id,
-          planId,
-          cicloId,
-          generacion,
-          estatusInscripcion,
-          utmSourceParaDb
-        ]
-      );
-
-      const inscripcion = insProgRes.rows[0];
-
-      const atribucion = await registrarAtribucionSiAplica(client, {
-        codigoReferido: codigoReferidoParaDb,
-        codigoAlianza: codigoUnicoAlianza,
-        personaId: persona.persona_id,
-        prospectoId: persona.persona_id,
-        alumnoId: alumno.alumno_id,
-        inscripcionId: inscripcion.inscripcion_id,
-        correoProspecto: emailPersonal,
-        nombreProspecto: `${nombre} ${apellidoPaterno}`,
-        programaCodigo: plan.clave_plan,
-        origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
-        utmSource: utmSourceParaDb,
-        utmMedium: body.utm_medium || 'inscripcion',
-        utmCampaign: body.utm_campaign || plan.clave_plan,
-        metadata: {
-          plan_id: planId,
-          ciclo_id: cicloId,
-          codigo_alianza: codigoUnicoAlianza || null,
-          franquicia_id: franquiciaIdResuelto
-        }
-      });
-
-      if (atribucion) {
-        await client.query(
-          `UPDATE public.atribuciones_referido
-           SET estatus_atribucion = CASE WHEN estatus_atribucion = 'activa' THEN 'inscrito' ELSE estatus_atribucion END,
-               alumno_id = COALESCE(alumno_id, $1::uuid),
-               inscripcion_id = COALESCE(inscripcion_id, $2::uuid),
-               updated_at = NOW()
-           WHERE atribucion_id = $3::uuid`,
-          [alumno.alumno_id, inscripcion.inscripcion_id, atribucion.atribucion_id]
-        );
-      }
-
-      let alianzaCodigoRow = null;
-      if (codigoUnicoAlianza) {
-        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
-          codigo: codigoUnicoAlianza,
-          estado: 'canjeado',
-          escalonAplicado: body.escalon_aplicado != null && body.escalon_aplicado !== '' ? Number(body.escalon_aplicado) : null,
-          grupoTamano: body.numero_personas_grupo || 1,
+        const atribucion = await registrarAtribucionSiAplica(client, {
+          codigoReferido: codigoReferidoParaDb,
+          codigoAlianza: codigoUnicoAlianza,
+          personaId: persona.persona_id,
+          prospectoId: persona.persona_id,
+          alumnoId: alumno.alumno_id,
+          inscripcionId: inscripcion.inscripcion_id,
+          correoProspecto: emailPersonal,
+          nombreProspecto: `${nombre} ${apellidoPaterno}`,
           programaCodigo: plan.clave_plan,
-          cohorteCodigo: generacion,
-          inscripcionRefOpaco: inscripcion.inscripcion_id
+          origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
+          utmSource: utmSourceParaDb,
+          utmMedium: body.utm_medium || 'inscripcion',
+          utmCampaign: body.utm_campaign || plan.clave_plan,
+          metadata: {
+            plan_id: planId,
+            ciclo_id: cicloId,
+            codigo_alianza: codigoUnicoAlianza || null,
+            franquicia_id: franqEfectiva
+          }
         });
-      }
 
-      await registrarBitacora(client, {
-        accion: 'inscribir_alumno_programa',
-        entidad: 'inscripciones_programa',
-        registroId: inscripcion.inscripcion_id,
-        usuarioActor: body.usuario_actor,
-        detalle: {
-          persona_id: persona.persona_id,
-          alumno_id: alumno.alumno_id,
-          franquicia_id: franquiciaIdResuelto,
-          plan_id: planId,
-          ciclo_id: cicloId,
-          atribucion_id: atribucion?.atribucion_id || null,
-          codigo_alianza: codigoUnicoAlianza || null,
-          codigo_referido: codigoReferidoParaDb || null,
-          utm_source: utmSourceParaDb || null
+        if (atribucion) {
+          await client.query(
+            `UPDATE public.atribuciones_referido
+             SET estatus_atribucion = CASE WHEN estatus_atribucion = 'activa' THEN 'inscrito' ELSE estatus_atribucion END,
+                 alumno_id = COALESCE(alumno_id, $1::uuid),
+                 inscripcion_id = COALESCE(inscripcion_id, $2::uuid),
+                 updated_at = NOW()
+             WHERE atribucion_id = $3::uuid`,
+            [alumno.alumno_id, inscripcion.inscripcion_id, atribucion.atribucion_id]
+          );
         }
+
+        let alianzaCodigoRow = null;
+        if (codigoUnicoAlianza) {
+          alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+            codigo: codigoUnicoAlianza,
+            estado: 'canjeado',
+            escalonAplicado: body.escalon_aplicado != null && body.escalon_aplicado !== '' ? Number(body.escalon_aplicado) : null,
+            grupoTamano: body.numero_personas_grupo || 1,
+            programaCodigo: plan.clave_plan,
+            cohorteCodigo: generacion,
+            inscripcionRefOpaco: inscripcion.inscripcion_id
+          });
+        }
+
+        await registrarBitacora(client, {
+          accion: 'inscribir_alumno_programa',
+          entidad: 'inscripciones_programa',
+          registroId: inscripcion.inscripcion_id,
+          usuarioActor: body.usuario_actor,
+          detalle: {
+            persona_id: persona.persona_id,
+            alumno_id: alumno.alumno_id,
+            franquicia_id: franqEfectiva,
+            plan_id: planId,
+            ciclo_id: cicloId,
+            atribucion_id: atribucion?.atribucion_id || null,
+            codigo_alianza: codigoUnicoAlianza || null,
+            codigo_referido: codigoReferidoParaDb || null,
+            utm_source: utmSourceParaDb || null
+          }
+        });
+
+        return { plan, persona, alumno, inscripcion, atribucion, alianzaCodigoRow, franqEfectiva };
       });
 
-      await client.query('COMMIT');
-      enTransaccion = false;
-
+      const { plan, persona, alumno, inscripcion, atribucion, alianzaCodigoRow, franqEfectiva } = txResult;
       let alianzaEventoEncolado = false;
+
       if (codigoUnicoAlianza) {
         try {
           await alianzaService.encolarEvento({
@@ -1494,7 +1572,7 @@ function createPersonasRouter(pool) {
               id_inscripcion: String(inscripcion.inscripcion_id),
               id_alumno: String(alumno.alumno_id),
               programa: plan.clave_plan || null,
-              cohorte: generacion || null,
+              cohorte: inscripcion.generacion || null,
               correo_prospecto: emailPersonal || null
             }
           });
@@ -1516,7 +1594,7 @@ function createPersonasRouter(pool) {
             telefono: limpiarTexto(body.telefono_movil || body.telefono, 40) || '',
             matricula: alumno.matricula,
             planId,
-            generacion,
+            generacion: inscripcion.generacion,
             inscripcionId: inscripcion.inscripcion_id,
             utmSource: utmSourceParaDb,
             codigoReferido: codigoReferidoParaDb,
@@ -1525,32 +1603,34 @@ function createPersonasRouter(pool) {
             curp: limpiarTexto(body.curp, 25)?.toUpperCase() || null
           });
 
-          if (hsResult.contactId) {
-            await pool.query(
-              `UPDATE public.personas
-               SET hubspot_contact_id = $1,
-                   hubspot_last_synced_at = NOW(),
-                   updated_at = NOW()
-               WHERE persona_id = $2::uuid`,
-              [String(hsResult.contactId), persona.persona_id]
-            );
-          }
+          await withTenantTransaction(pool, txCtx, async (client) => {
+            if (hsResult.contactId) {
+              await client.query(
+                `UPDATE public.personas
+                 SET hubspot_contact_id = $1,
+                     hubspot_last_synced_at = NOW(),
+                     updated_at = NOW()
+                 WHERE persona_id = $2::uuid`,
+                [String(hsResult.contactId), persona.persona_id]
+              );
+            }
 
-          await pool.query(
-            `INSERT INTO public.hubspot_sync_logs (
-               entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync
-             )
-             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
-            [
-              'inscripciones_programa',
-              String(inscripcion.inscripcion_id),
-              String(hsResult.contactId || 'sin_id'),
-              'db_a_hubspot',
-              'inscripcion_directa',
-              JSON.stringify({ ...hsResult, codigo_alianza: codigoUnicoAlianza || null }),
-              'exitoso'
-            ]
-          );
+            await client.query(
+              `INSERT INTO public.hubspot_sync_logs (
+                 entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync
+               )
+               VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+              [
+                'inscripciones_programa',
+                String(inscripcion.inscripcion_id),
+                String(hsResult.contactId || 'sin_id'),
+                'db_a_hubspot',
+                'inscripcion_directa',
+                JSON.stringify({ ...hsResult, codigo_alianza: codigoUnicoAlianza || null }),
+                'exitoso'
+              ]
+            );
+          }).catch(() => {});
 
           hubspotSync = { ok: true, contact_id: hsResult.contactId || null };
         } catch (hsError) {
@@ -1571,7 +1651,7 @@ function createPersonasRouter(pool) {
           nombre_plan: plan.nombre_plan,
           ciclo_id: cicloId,
           estatus: inscripcion.estatus,
-          franquicia_id: franquiciaIdResuelto,
+          franquicia_id: franqEfectiva,
           atribucion_id: atribucion?.atribucion_id || null,
           atribucion,
           codigo_alianza: codigoUnicoAlianza || null,
@@ -1581,13 +1661,6 @@ function createPersonasRouter(pool) {
         alianza_evento_encolado: alianzaEventoEncolado
       });
     } catch (err) {
-      if (enTransaccion) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rollbackErr) {
-          console.error('Error en ROLLBACK:', rollbackErr.message);
-        }
-      }
       console.error('Error en POST /inscripciones:', err);
 
       if (err.code === '23505') {
@@ -1602,16 +1675,20 @@ function createPersonasRouter(pool) {
           error: `Formato inválido en parámetro o campo: ${err.message}`
         });
       }
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({
+          ok: false,
+          error: 'Operación bloqueada por política RLS multi-tenant'
+        });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
   router.post('/matricular', async (req, res) => {
     const body = req.body || {};
     const personaId = body.persona_id || body.personaId;
-    return ejecutarMatriculaPersona(personaId, body, res);
+    return ejecutarMatriculaPersona(personaId, body, req, res);
   });
 
   router.post('/registro-alumno-db', async (req, res) => {
@@ -1696,241 +1773,289 @@ function createPersonasRouter(pool) {
         ? await bcrypt.hash(password, 10)
         : null;
 
-    const client = await pool.connect();
+    const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
+    const utmSourceParaDb = utmSourceLimpio || null;
+
+    let franquiciaIdResuelto = null;
+    try {
+      franquiciaIdResuelto = await withTenantTransaction(
+        pool,
+        resolverTxContext(req, null, { allowPublicRead: true }),
+        (client) =>
+          resolverFranquiciaDesdeRequest(client, req, {
+            codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
+            slugRaw: slugFranquicia
+          })
+      );
+    } catch {
+      franquiciaIdResuelto = null;
+    }
+
+    if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
+      franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
+    }
+
+    const txCtx = resolverTxContext(req, franquiciaIdResuelto);
 
     try {
-      await client.query('BEGIN');
+      const txResult = await withTenantTransaction(pool, txCtx, async (client) => {
+        const [planCheck, cicloCheck] = await Promise.all([
+          client.query('SELECT plan_id, clave_plan, nombre_plan FROM public.planes_estudio WHERE plan_id = $1::int', [planIdNum]),
+          client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int', [cicloIdNum])
+        ]);
 
-      const [planCheck, cicloCheck] = await Promise.all([
-        client.query('SELECT plan_id, clave_plan, nombre_plan FROM public.planes_estudio WHERE plan_id = $1::int', [planIdNum]),
-        client.query('SELECT ciclo_id FROM public.ciclos_escolares WHERE ciclo_id = $1::int', [cicloIdNum])
-      ]);
+        if (planCheck.rowCount === 0) {
+          const err = new Error(`El plan_id ${planIdNum} no existe.`);
+          err.statusCode = 400;
+          throw err;
+        }
 
-      if (planCheck.rowCount === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ ok: false, error: `El plan_id ${planIdNum} no existe.` });
-      }
+        if (cicloCheck.rowCount === 0) {
+          const err = new Error(`El ciclo_ingreso_id ${cicloIdNum} no existe.`);
+          err.statusCode = 400;
+          throw err;
+        }
 
-      if (cicloCheck.rowCount === 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ ok: false, error: `El ciclo_ingreso_id ${cicloIdNum} no existe.` });
-      }
+        const planRow = planCheck.rows[0];
+        const programaCodigo = planRow.clave_plan || String(planIdNum);
+        const cohorteValor =
+          (cohorte && String(cohorte).trim()) ||
+          (generacion && String(generacion).trim()) ||
+          null;
 
-      const planRow = planCheck.rows[0];
-      const programaCodigo = planRow.clave_plan || String(planIdNum);
-      const cohorteValor =
-        (cohorte && String(cohorte).trim()) ||
-        (generacion && String(generacion).trim()) ||
-        null;
+        const personaBuscada = await client.query(
+          `SELECT persona_id, franquicia_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
+          [cleanEmail]
+        );
 
-      const codigoReferidoParaDb = codigoReferidoLimpio || utmSourceLimpio || null;
-      const utmSourceParaDb = utmSourceLimpio || null;
-      let franquiciaIdResuelto = await resolverFranquiciaDesdeRequest(client, req, {
-        codigoRaw: codigoReferidoParaDb || codigoUnicoAlianza,
-        slugRaw: slugFranquicia
+        let personaId;
+        let franqEfectiva = franquiciaIdResuelto;
+        if (personaBuscada.rows.length > 0) {
+          personaId = personaBuscada.rows[0].persona_id;
+          franqEfectiva = personaBuscada.rows[0].franquicia_id || franquiciaIdResuelto;
+          await client.query(
+            `UPDATE public.personas
+             SET nombre = COALESCE(NULLIF($1, ''), nombre),
+                 apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
+                 apellido_materno = COALESCE(NULLIF($3, ''), apellido_materno),
+                 telefono_movil = COALESCE(NULLIF($4, ''), telefono_movil),
+                 curp = COALESCE(NULLIF($5, ''), curp),
+                 pais_residencia = COALESCE(NULLIF($6, ''), pais_residencia),
+                 estado_residencia = COALESCE(NULLIF($7, ''), estado_residencia),
+                 ciudad_residencia = COALESCE(NULLIF($8, ''), ciudad_residencia),
+                 rfc = COALESCE(NULLIF($9, ''), rfc),
+                 tipo_persona = COALESCE(NULLIF($10, ''), tipo_persona),
+                 fuente_origen = COALESCE(NULLIF($11, ''), fuente_origen),
+                 utm_source = COALESCE(NULLIF($12, ''), utm_source),
+                 rol_principal = COALESCE(NULLIF($13, ''), rol_principal),
+                 notas = COALESCE(NULLIF($14, ''), notas),
+                 franquicia_id = COALESCE(franquicia_id, $15::uuid),
+                 updated_at = NOW()
+             WHERE persona_id = $16::uuid`,
+            [
+              nombre ? String(nombre).trim() : '',
+              apellido_paterno ? String(apellido_paterno).trim() : '',
+              apellido_materno ? String(apellido_materno).trim() : '',
+              telefono ? String(telefono).trim() : '',
+              curpLimpia || '',
+              pais ? String(pais).trim() : '',
+              estado ? String(estado).trim() : '',
+              ciudad ? String(ciudad).trim() : '',
+              rfcLimpio || '',
+              tipoPersonaLimpio || '',
+              fuenteOrigenLimpia || '',
+              utmSourceParaDb || '',
+              rolPrincipalLimpio || '',
+              notasLimpias || '',
+              franqEfectiva,
+              personaId
+            ]
+          );
+        } else {
+          const personaNueva = await client.query(
+            `INSERT INTO public.personas (
+               nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
+               curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
+               fuente_origen, utm_source, rol_principal, notas, franquicia_id
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid)
+             RETURNING persona_id`,
+            [
+              nombre ? String(nombre).trim() : '',
+              apellido_paterno ? String(apellido_paterno).trim() : '',
+              apellido_materno ? String(apellido_materno).trim() : null,
+              cleanEmail,
+              telefono ? String(telefono).trim() : null,
+              curpLimpia,
+              rfcLimpio,
+              tipoPersonaLimpio,
+              pais ? String(pais).trim() : null,
+              estado ? String(estado).trim() : null,
+              ciudad ? String(ciudad).trim() : null,
+              fuenteOrigenLimpia,
+              utmSourceParaDb,
+              rolPrincipalLimpio,
+              notasLimpias,
+              franqEfectiva
+            ]
+          );
+          personaId = personaNueva.rows[0].persona_id;
+        }
+
+        const alumnoBuscado = await client.query(
+          `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
+          [personaId]
+        );
+
+        let alumnoId;
+        let matricula;
+        if (alumnoBuscado.rows.length > 0) {
+          alumnoId = alumnoBuscado.rows[0].alumno_id;
+          matricula = alumnoBuscado.rows[0].matricula;
+          await client.query(
+            `UPDATE public.alumnos
+             SET grado_academico_previo = COALESCE(NULLIF($1, ''), grado_academico_previo),
+                 institucion_procedencia = COALESCE(NULLIF($2, ''), institucion_procedencia),
+                 empresa_actual = COALESCE(NULLIF($3, ''), empresa_actual),
+                 puesto_actual = COALESCE(NULLIF($4, ''), puesto_actual),
+                 franquicia_id = COALESCE(franquicia_id, $5::uuid),
+                 updated_at = NOW()
+             WHERE alumno_id = $6::uuid`,
+            [
+              grado_academico_previo ? String(grado_academico_previo).trim() : '',
+              institucion_procedencia ? String(institucion_procedencia).trim() : '',
+              empresa_actual ? String(empresa_actual).trim() : '',
+              puesto_actual ? String(puesto_actual).trim() : '',
+              franqEfectiva,
+              alumnoId
+            ]
+          );
+        } else {
+          matricula = generarMatricula('BBS');
+          const alumnoNuevo = await client.query(
+            `INSERT INTO public.alumnos (
+               persona_id, matricula, grado_academico_previo,
+               institucion_procedencia, empresa_actual, puesto_actual, estatus_general, franquicia_id
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo', $7::uuid)
+             RETURNING alumno_id, matricula`,
+            [
+              personaId,
+              matricula,
+              grado_academico_previo ? String(grado_academico_previo).trim() : null,
+              institucion_procedencia ? String(institucion_procedencia).trim() : null,
+              empresa_actual ? String(empresa_actual).trim() : null,
+              puesto_actual ? String(puesto_actual).trim() : null,
+              franqEfectiva
+            ]
+          );
+          alumnoId = alumnoNuevo.rows[0].alumno_id;
+          matricula = alumnoNuevo.rows[0].matricula;
+        }
+
+        const inscripcionNueva = await client.query(
+          `INSERT INTO public.inscripciones_programa (
+             alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion, utm_source, franquicia_id
+           )
+           VALUES ($1::uuid, $2::int, $3::int, $4, CURRENT_DATE, $5, $6::uuid)
+           ON CONFLICT (alumno_id, plan_id) DO UPDATE
+           SET ciclo_ingreso_id = EXCLUDED.ciclo_ingreso_id,
+               generacion = COALESCE(NULLIF(EXCLUDED.generacion, ''), public.inscripciones_programa.generacion),
+               utm_source = COALESCE(NULLIF(EXCLUDED.utm_source, ''), public.inscripciones_programa.utm_source),
+               franquicia_id = COALESCE(public.inscripciones_programa.franquicia_id, EXCLUDED.franquicia_id),
+               fecha_inscripcion = CURRENT_DATE,
+               updated_at = NOW()
+           RETURNING *`,
+          [
+            alumnoId,
+            planIdNum,
+            cicloIdNum,
+            cohorteValor,
+            utmSourceParaDb,
+            franqEfectiva
+          ]
+        );
+
+        const inscripcionCreada = inscripcionNueva.rows[0];
+        const nombreCompleto = [nombre, apellido_paterno, apellido_materno]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+
+        let atribucionRegistrada = null;
+        if (codigoReferidoParaDb || utmSourceParaDb) {
+          atribucionRegistrada = await registrarAtribucionSiAplica(client, {
+            codigoReferido: codigoReferidoParaDb,
+            codigoAlianza: codigoUnicoAlianza,
+            personaId,
+            prospectoId: personaId,
+            alumnoId,
+            inscripcionId: inscripcionCreada.inscripcion_id,
+            correoProspecto: cleanEmail,
+            nombreProspecto: nombreCompleto || cleanEmail,
+            programaCodigo,
+            origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
+            utmSource: utmSourceParaDb,
+            utmMedium: utm_medium ? String(utm_medium).trim() : null,
+            utmCampaign: utm_campaign ? String(utm_campaign).trim() : null,
+            metadata: {
+              inscripcion_id: inscripcionCreada.inscripcion_id,
+              plan_id: planIdNum,
+              ciclo_ingreso_id: cicloIdNum,
+              matricula,
+              codigo_alianza: codigoUnicoAlianza || null,
+              franquicia_id: franqEfectiva
+            }
+          });
+        }
+
+        const idInscripcionOpaco = String(inscripcionCreada.inscripcion_id);
+        const numGrupo = Number(numero_personas_grupo) > 0 ? Number(numero_personas_grupo) : 1;
+        const escalonNum = escalon_aplicado != null && escalon_aplicado !== '' ? Number(escalon_aplicado) : null;
+
+        let alianzaCodigoRow = null;
+        if (codigoUnicoAlianza) {
+          alianzaCodigoRow = await upsertAlianzaCodigo(client, {
+            codigo: codigoUnicoAlianza,
+            estado: 'canjeado',
+            escalonAplicado: escalonNum,
+            grupoTamano: numGrupo,
+            programaCodigo,
+            cohorteCodigo: cohorteValor,
+            inscripcionRefOpaco: idInscripcionOpaco
+          });
+        }
+
+        return {
+          personaId,
+          alumnoId,
+          matricula,
+          programaCodigo,
+          cohorteValor,
+          inscripcionCreada,
+          atribucionRegistrada,
+          alianzaCodigoRow,
+          idInscripcionOpaco,
+          numGrupo,
+          escalonNum,
+          franqEfectiva
+        };
       });
 
-      if (!franquiciaIdResuelto && esUuid(process.env.DEFAULT_FRANQUICIA_ID)) {
-        franquiciaIdResuelto = String(process.env.DEFAULT_FRANQUICIA_ID).trim();
-      }
-
-      const personaBuscada = await client.query(
-        `SELECT persona_id FROM public.personas WHERE LOWER(email_personal) = $1 LIMIT 1`,
-        [cleanEmail]
-      );
-
-      let personaId;
-      if (personaBuscada.rows.length > 0) {
-        personaId = personaBuscada.rows[0].persona_id;
-        await client.query(
-          `UPDATE public.personas
-           SET nombre = COALESCE(NULLIF($1, ''), nombre),
-               apellido_paterno = COALESCE(NULLIF($2, ''), apellido_paterno),
-               apellido_materno = COALESCE(NULLIF($3, ''), apellido_materno),
-               telefono_movil = COALESCE(NULLIF($4, ''), telefono_movil),
-               curp = COALESCE(NULLIF($5, ''), curp),
-               pais_residencia = COALESCE(NULLIF($6, ''), pais_residencia),
-               estado_residencia = COALESCE(NULLIF($7, ''), estado_residencia),
-               ciudad_residencia = COALESCE(NULLIF($8, ''), ciudad_residencia),
-               rfc = COALESCE(NULLIF($9, ''), rfc),
-               tipo_persona = COALESCE(NULLIF($10, ''), tipo_persona),
-               fuente_origen = COALESCE(NULLIF($11, ''), fuente_origen),
-               utm_source = COALESCE(NULLIF($12, ''), utm_source),
-               rol_principal = COALESCE(NULLIF($13, ''), rol_principal),
-               notas = COALESCE(NULLIF($14, ''), notas),
-               franquicia_id = COALESCE(franquicia_id, $15::uuid),
-               updated_at = NOW()
-           WHERE persona_id = $16::uuid`,
-          [
-            nombre ? String(nombre).trim() : '',
-            apellido_paterno ? String(apellido_paterno).trim() : '',
-            apellido_materno ? String(apellido_materno).trim() : '',
-            telefono ? String(telefono).trim() : '',
-            curpLimpia || '',
-            pais ? String(pais).trim() : '',
-            estado ? String(estado).trim() : '',
-            ciudad ? String(ciudad).trim() : '',
-            rfcLimpio || '',
-            tipoPersonaLimpio || '',
-            fuenteOrigenLimpia || '',
-            utmSourceParaDb || '',
-            rolPrincipalLimpio || '',
-            notasLimpias || '',
-            franquiciaIdResuelto,
-            personaId
-          ]
-        );
-      } else {
-        const personaNueva = await client.query(
-          `INSERT INTO public.personas (
-             nombre, apellido_paterno, apellido_materno, email_personal, telefono_movil,
-             curp, rfc, tipo_persona, pais_residencia, estado_residencia, ciudad_residencia,
-             fuente_origen, utm_source, rol_principal, notas, franquicia_id
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::uuid)
-           RETURNING persona_id`,
-          [
-            nombre ? String(nombre).trim() : '',
-            apellido_paterno ? String(apellido_paterno).trim() : '',
-            apellido_materno ? String(apellido_materno).trim() : null,
-            cleanEmail,
-            telefono ? String(telefono).trim() : null,
-            curpLimpia,
-            rfcLimpio,
-            tipoPersonaLimpio,
-            pais ? String(pais).trim() : null,
-            estado ? String(estado).trim() : null,
-            ciudad ? String(ciudad).trim() : null,
-            fuenteOrigenLimpia,
-            utmSourceParaDb,
-            rolPrincipalLimpio,
-            notasLimpias,
-            franquiciaIdResuelto
-          ]
-        );
-        personaId = personaNueva.rows[0].persona_id;
-      }
-
-      const alumnoBuscado = await client.query(
-        `SELECT alumno_id, matricula FROM public.alumnos WHERE persona_id = $1::uuid LIMIT 1`,
-        [personaId]
-      );
-
-      let alumnoId;
-      let matricula;
-      if (alumnoBuscado.rows.length > 0) {
-        alumnoId = alumnoBuscado.rows[0].alumno_id;
-        matricula = alumnoBuscado.rows[0].matricula;
-        await client.query(
-          `UPDATE public.alumnos
-           SET grado_academico_previo = COALESCE(NULLIF($1, ''), grado_academico_previo),
-               institucion_procedencia = COALESCE(NULLIF($2, ''), institucion_procedencia),
-               empresa_actual = COALESCE(NULLIF($3, ''), empresa_actual),
-               puesto_actual = COALESCE(NULLIF($4, ''), puesto_actual),
-               updated_at = NOW()
-           WHERE alumno_id = $5::uuid`,
-          [
-            grado_academico_previo ? String(grado_academico_previo).trim() : '',
-            institucion_procedencia ? String(institucion_procedencia).trim() : '',
-            empresa_actual ? String(empresa_actual).trim() : '',
-            puesto_actual ? String(puesto_actual).trim() : '',
-            alumnoId
-          ]
-        );
-      } else {
-        matricula = generarMatricula('BBS');
-        const alumnoNuevo = await client.query(
-          `INSERT INTO public.alumnos (
-             persona_id, matricula, grado_academico_previo,
-             institucion_procedencia, empresa_actual, puesto_actual, estatus_general
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, $6, 'activo')
-           RETURNING alumno_id, matricula`,
-          [
-            personaId,
-            matricula,
-            grado_academico_previo ? String(grado_academico_previo).trim() : null,
-            institucion_procedencia ? String(institucion_procedencia).trim() : null,
-            empresa_actual ? String(empresa_actual).trim() : null,
-            puesto_actual ? String(puesto_actual).trim() : null
-          ]
-        );
-        alumnoId = alumnoNuevo.rows[0].alumno_id;
-        matricula = alumnoNuevo.rows[0].matricula;
-      }
-
-      const inscripcionNueva = await client.query(
-        `INSERT INTO public.inscripciones_programa (
-           alumno_id, plan_id, ciclo_ingreso_id, generacion, fecha_inscripcion, utm_source
-         )
-         VALUES ($1::uuid, $2::int, $3::int, $4, CURRENT_DATE, $5)
-         ON CONFLICT (alumno_id, plan_id) DO UPDATE
-         SET ciclo_ingreso_id = EXCLUDED.ciclo_ingreso_id,
-             generacion = COALESCE(NULLIF(EXCLUDED.generacion, ''), public.inscripciones_programa.generacion),
-             utm_source = COALESCE(NULLIF(EXCLUDED.utm_source, ''), public.inscripciones_programa.utm_source),
-             fecha_inscripcion = CURRENT_DATE,
-             updated_at = NOW()
-         RETURNING *`,
-        [
-          alumnoId,
-          planIdNum,
-          cicloIdNum,
-          cohorteValor,
-          utmSourceParaDb
-        ]
-      );
-
-      const inscripcionCreada = inscripcionNueva.rows[0];
-      const nombreCompleto = [nombre, apellido_paterno, apellido_materno]
-        .filter(Boolean)
-        .join(' ')
-        .trim();
-
-      let atribucionRegistrada = null;
-      if (codigoReferidoParaDb || utmSourceParaDb) {
-        atribucionRegistrada = await registrarAtribucionSiAplica(client, {
-          codigoReferido: codigoReferidoParaDb,
-          codigoAlianza: codigoUnicoAlianza,
-          personaId,
-          prospectoId: personaId,
-          alumnoId,
-          inscripcionId: inscripcionCreada.inscripcion_id,
-          correoProspecto: cleanEmail,
-          nombreProspecto: nombreCompleto || cleanEmail,
-          programaCodigo,
-          origenCanal: codigoReferidoLimpio ? 'codigo_referido' : 'enlace',
-          utmSource: utmSourceParaDb,
-          utmMedium: utm_medium ? String(utm_medium).trim() : null,
-          utmCampaign: utm_campaign ? String(utm_campaign).trim() : null,
-          metadata: {
-            inscripcion_id: inscripcionCreada.inscripcion_id,
-            plan_id: planIdNum,
-            ciclo_ingreso_id: cicloIdNum,
-            matricula,
-            codigo_alianza: codigoUnicoAlianza || null,
-            franquicia_id: franquiciaIdResuelto
-          }
-        });
-      }
-
-      const idInscripcionOpaco = String(inscripcionCreada.inscripcion_id);
-      const numGrupo = Number(numero_personas_grupo) > 0 ? Number(numero_personas_grupo) : 1;
-      const escalonNum = escalon_aplicado != null && escalon_aplicado !== '' ? Number(escalon_aplicado) : null;
-
-      let alianzaCodigoRow = null;
-      if (codigoUnicoAlianza) {
-        alianzaCodigoRow = await upsertAlianzaCodigo(client, {
-          codigo: codigoUnicoAlianza,
-          estado: 'canjeado',
-          escalonAplicado: escalonNum,
-          grupoTamano: numGrupo,
-          programaCodigo,
-          cohorteCodigo: cohorteValor,
-          inscripcionRefOpaco: idInscripcionOpaco
-        });
-      }
-
-      await client.query('COMMIT');
+      const {
+        personaId,
+        alumnoId,
+        matricula,
+        programaCodigo,
+        cohorteValor,
+        inscripcionCreada,
+        atribucionRegistrada,
+        alianzaCodigoRow,
+        idInscripcionOpaco,
+        numGrupo,
+        escalonNum,
+        franqEfectiva
+      } = txResult;
 
       let alianzaEventosEncolados = false;
       if (codigoUnicoAlianza) {
@@ -1965,6 +2090,7 @@ function createPersonasRouter(pool) {
       }
 
       const apellidoCompleto = [apellido_paterno, apellido_materno].filter(Boolean).join(' ').trim();
+      const postTxCtx = resolverTxContext(req, franqEfectiva);
 
       try {
         const hsResult = await enviarAHubSpot({
@@ -1984,51 +2110,53 @@ function createPersonasRouter(pool) {
           curp: curpLimpia
         });
 
-        if (hsResult.contactId) {
-          await pool.query(
-            `UPDATE public.personas
-             SET hubspot_contact_id = $1,
-                 hubspot_last_synced_at = NOW(),
-                 updated_at = NOW()
-             WHERE persona_id = $2::uuid`,
-            [String(hsResult.contactId), personaId]
-          );
-        }
+        await withTenantTransaction(pool, postTxCtx, async (client) => {
+          if (hsResult.contactId) {
+            await client.query(
+              `UPDATE public.personas
+               SET hubspot_contact_id = $1,
+                   hubspot_last_synced_at = NOW(),
+                   updated_at = NOW()
+               WHERE persona_id = $2::uuid`,
+              [String(hsResult.contactId), personaId]
+            );
+          }
 
-        if (hsResult.dealId && hsResult.dealId !== 'omitido_sin_scope_deals') {
-          await pool.query(
-            `UPDATE public.inscripciones_programa
-             SET hubspot_deal_id = $1,
-                 hubspot_pipeline_stage = $2,
-                 updated_at = NOW()
-             WHERE inscripcion_id = $3::uuid`,
-            [String(hsResult.dealId), hsResult.stage, inscripcionCreada.inscripcion_id]
-          );
-        }
+          if (hsResult.dealId && hsResult.dealId !== 'omitido_sin_scope_deals') {
+            await client.query(
+              `UPDATE public.inscripciones_programa
+               SET hubspot_deal_id = $1,
+                   hubspot_pipeline_stage = $2,
+                   updated_at = NOW()
+               WHERE inscripcion_id = $3::uuid`,
+              [String(hsResult.dealId), hsResult.stage, inscripcionCreada.inscripcion_id]
+            );
+          }
 
-        await pool.query(
-          `INSERT INTO public.hubspot_sync_logs (
-             entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync
-           )
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
-          [
-            'inscripciones_programa',
-            String(inscripcionCreada.inscripcion_id),
-            String(hsResult.contactId || hsResult.dealId || 'sin_id'),
-            'db_a_hubspot',
-            'crear_inscripcion_contacto',
-            JSON.stringify({
-              ...hsResult,
-              utm_source: utmSourceParaDb,
-              codigo_referido: codigoReferidoParaDb,
-              codigo_alianza: codigoUnicoAlianza || null,
-              atribucion_id: atribucionRegistrada?.atribucion_id || null,
-              franquicia_id: franquiciaIdResuelto,
-              password_hash_enviado: Boolean(passwordHash)
-            }),
-            'exitoso'
-          ]
-        );
+          await client.query(
+            `INSERT INTO public.hubspot_sync_logs (
+               entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync
+             )
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+            [
+              'inscripciones_programa',
+              String(inscripcionCreada.inscripcion_id),
+              String(hsResult.contactId || hsResult.dealId || 'sin_id'),
+              'db_a_hubspot',
+              'crear_inscripcion_contacto',
+              JSON.stringify({
+                ...hsResult,
+                utm_source: utmSourceParaDb,
+                codigo_referido: codigoReferidoParaDb,
+                codigo_alianza: codigoUnicoAlianza || null,
+                atribucion_id: atribucionRegistrada?.atribucion_id || null,
+                franquicia_id: franqEfectiva,
+                password_hash_enviado: Boolean(passwordHash)
+              }),
+              'exitoso'
+            ]
+          );
+        }).catch(() => {});
 
         return res.status(201).json({
           ok: true,
@@ -2040,7 +2168,7 @@ function createPersonasRouter(pool) {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
-          franquicia_id: franquiciaIdResuelto,
+          franquicia_id: franqEfectiva,
           codigo_alianza: codigoUnicoAlianza,
           alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
@@ -2057,31 +2185,33 @@ function createPersonasRouter(pool) {
       } catch (hsError) {
         console.error('Error sincronizando con HubSpot:', hsError);
 
-        await pool.query(
-          `INSERT INTO public.hubspot_sync_logs (
-             entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync, mensaje_error
-           )
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)`,
-          [
-            'inscripciones_programa',
-            String(inscripcionCreada.inscripcion_id),
-            'sin_id',
-            'db_a_hubspot',
-            'crear_inscripcion_contacto',
-            JSON.stringify({
-              email: cleanEmail,
-              plan_id: planIdNum,
-              generacion: cohorteValor,
-              utm_source: utmSourceParaDb,
-              codigo_referido: codigoReferidoParaDb,
-              codigo_alianza: codigoUnicoAlianza || null,
-              atribucion_id: atribucionRegistrada?.atribucion_id || null,
-              franquicia_id: franquiciaIdResuelto
-            }),
-            'error',
-            hsError.message
-          ]
-        );
+        await withTenantTransaction(pool, postTxCtx, async (client) => {
+          await client.query(
+            `INSERT INTO public.hubspot_sync_logs (
+               entidad, registro_local_id, hubspot_object_id, direccion, evento, payload_json, estatus_sync, mensaje_error
+             )
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)`,
+            [
+              'inscripciones_programa',
+              String(inscripcionCreada.inscripcion_id),
+              'sin_id',
+              'db_a_hubspot',
+              'crear_inscripcion_contacto',
+              JSON.stringify({
+                email: cleanEmail,
+                plan_id: planIdNum,
+                generacion: cohorteValor,
+                utm_source: utmSourceParaDb,
+                codigo_referido: codigoReferidoParaDb,
+                codigo_alianza: codigoUnicoAlianza || null,
+                atribucion_id: atribucionRegistrada?.atribucion_id || null,
+                franquicia_id: franqEfectiva
+              }),
+              'error',
+              hsError.message
+            ]
+          );
+        }).catch(() => {});
 
         return res.status(201).json({
           ok: true,
@@ -2095,7 +2225,7 @@ function createPersonasRouter(pool) {
           tipo_persona: tipoPersonaLimpio,
           fuente_origen: fuenteOrigenLimpia,
           rol_principal: rolPrincipalLimpio,
-          franquicia_id: franquiciaIdResuelto,
+          franquicia_id: franqEfectiva,
           codigo_alianza: codigoUnicoAlianza,
           alianza_codigo: alianzaCodigoRow,
           alianza_eventos_encolados: alianzaEventosEncolados,
@@ -2106,11 +2236,14 @@ function createPersonasRouter(pool) {
         });
       }
     } catch (error) {
-      await client.query('ROLLBACK');
       console.error('Error guardando en PostgreSQL:', error);
-      return res.status(500).json({ ok: false, error: error.message, code: error.code || null });
-    } finally {
-      client.release();
+      if (error.code === '42501') {
+        return res.status(403).json({
+          ok: false,
+          error: 'Operación bloqueada por política RLS multi-tenant'
+        });
+      }
+      return res.status(error.statusCode || 500).json({ ok: false, error: error.message, code: error.code || null });
     }
   });
 
@@ -2120,128 +2253,142 @@ function createPersonasRouter(pool) {
       return res.status(400).json({ ok: false, error: 'personaId inválido' });
     }
 
+    const txCtx = resolverTxContext(req);
+    const idLimpio = String(personaId).trim();
+
     try {
-      const pRes = await pool.query(
-        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
-      );
-      if (!pRes.rows.length) {
-        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-      }
+      const payload = await withTenantTransaction(pool, txCtx, async (client) => {
+        const pRes = await client.query(
+          `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
+          [idLimpio]
+        );
+        if (!pRes.rows.length) {
+          return null;
+        }
 
-      const [aRes, dRes, insRes] = await Promise.all([
-        pool.query(`SELECT * FROM public.alumnos WHERE persona_id = $1::uuid`, [String(personaId).trim()]),
-        pool.query(`SELECT * FROM public.docentes WHERE persona_id = $1::uuid`, [String(personaId).trim()]),
-        pool.query(
-          `SELECT ip.*, pe.nombre_plan, pe.clave_plan, ce.nombre_ciclo, ce.codigo_ciclo
-           FROM public.inscripciones_programa ip
-           JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-           LEFT JOIN public.ciclos_escolares ce ON ce.ciclo_id = ip.ciclo_ingreso_id
-           WHERE a.persona_id = $1::uuid
-           ORDER BY ip.fecha_inscripcion DESC`,
-          [String(personaId).trim()]
-        )
-      ]);
+        const [aRes, dRes, insRes] = await Promise.all([
+          client.query(`SELECT * FROM public.alumnos WHERE persona_id = $1::uuid`, [idLimpio]),
+          client.query(`SELECT * FROM public.docentes WHERE persona_id = $1::uuid`, [idLimpio]),
+          client.query(
+            `SELECT ip.*, pe.nombre_plan, pe.clave_plan, ce.nombre_ciclo, ce.codigo_ciclo
+             FROM public.inscripciones_programa ip
+             JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+             LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+             LEFT JOIN public.ciclos_escolares ce ON ce.ciclo_id = ip.ciclo_ingreso_id
+             WHERE a.persona_id = $1::uuid
+             ORDER BY ip.fecha_inscripcion DESC`,
+            [idLimpio]
+          )
+        ]);
 
-      return res.json({
-        ok: true,
-        data: {
+        return {
           persona: pRes.rows[0],
           alumno: aRes.rows[0] || null,
           docente: dRes.rows[0] || null,
           inscripciones_programa: insRes.rows
-        }
+        };
       });
+
+      if (!payload) {
+        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
+      }
+
+      return res.json({ ok: true, data: payload });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 
   router.patch('/:id', async (req, res) => {
     const personaId = req.params.id;
-    const client = await pool.connect();
-  
+    if (!esUuid(personaId)) {
+      return res.status(400).json({ ok: false, error: 'personaId inválido' });
+    }
+
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
-  
-      const catalogo = await obtenerCatalogoRoles(client);
-      const body = req.body || {};
-      const updates = [];
-      const params = [];
-      let idx = 1;
-  
-      let nuevoRolNormalizado = null;
-      if (Object.prototype.hasOwnProperty.call(body, 'rol_principal')) {
-        nuevoRolNormalizado = String(body.rol_principal || '').trim().toLowerCase();
-        if (!nuevoRolNormalizado || !catalogo.has(nuevoRolNormalizado)) {
-          await client.query('ROLLBACK');
-          return res.status(400).json({ ok: false, error: 'Rol principal no válido en catálogo' });
+      const updated = await withTenantTransaction(pool, txCtx, async (client) => {
+        const catalogo = await obtenerCatalogoRoles(client);
+        const body = req.body || {};
+        const updates = [];
+        const params = [];
+        let idx = 1;
+
+        let nuevoRolNormalizado = null;
+        if (Object.prototype.hasOwnProperty.call(body, 'rol_principal')) {
+          nuevoRolNormalizado = String(body.rol_principal || '').trim().toLowerCase();
+          if (!nuevoRolNormalizado || !catalogo.has(nuevoRolNormalizado)) {
+            const err = new Error('Rol principal no válido en catálogo');
+            err.statusCode = 400;
+            throw err;
+          }
+          updates.push(`rol_principal = $${idx++}`);
+          params.push(nuevoRolNormalizado);
         }
-        updates.push(`rol_principal = $${idx++}`);
-        params.push(nuevoRolNormalizado);
-      }
-  
-      // Resto de campos permitidos de personas (ejemplo)
-      const camposPermitidos = [
-        'nombre', 'apellido_paterno', 'apellido_materno', 'email_personal',
-        'telefono_movil', 'curp', 'rfc', 'tipo_persona', 'empresa_actual',
-        'puesto_actual', 'pais_residencia', 'estado_residencia',
-        'ciudad_residencia', 'fuente_origen', 'utm_source', 'notas'
-      ];
-      for (const campo of camposPermitidos) {
-        if (Object.prototype.hasOwnProperty.call(body, campo)) {
-          updates.push(`${campo} = $${idx++}`);
-          params.push(body[campo]);
+
+        const camposPermitidos = [
+          'nombre', 'apellido_paterno', 'apellido_materno', 'email_personal',
+          'telefono_movil', 'curp', 'rfc', 'tipo_persona', 'empresa_actual',
+          'puesto_actual', 'pais_residencia', 'estado_residencia',
+          'ciudad_residencia', 'fuente_origen', 'utm_source', 'notas'
+        ];
+        for (const campo of camposPermitidos) {
+          if (Object.prototype.hasOwnProperty.call(body, campo)) {
+            updates.push(`${campo} = $${idx++}`);
+            params.push(body[campo]);
+          }
         }
-      }
-  
-      if (!updates.length) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ ok: false, error: 'Sin campos para actualizar' });
-      }
-  
-      updates.push(`updated_at = NOW()`);
-      params.push(personaId);
-  
-      const { rows } = await client.query(
-        `UPDATE public.personas
-            SET ${updates.join(', ')}
-          WHERE persona_id = $${idx}::uuid
-          RETURNING *`,
-        params
-      );
-  
-      if (!rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-      }
-  
-      const syncRoles = body.sync_persona_roles !== false;
-      if (nuevoRolNormalizado && syncRoles) {
-        await client.query(
-          `INSERT INTO public.persona_roles (persona_id, rol, activo)
-           VALUES ($1::uuid, $2, true)
-           ON CONFLICT (persona_id, rol)
-           DO UPDATE SET activo = true`,
-          [personaId, nuevoRolNormalizado]
+
+        if (!updates.length) {
+          const err = new Error('Sin campos para actualizar');
+          err.statusCode = 400;
+          throw err;
+        }
+
+        updates.push(`updated_at = NOW()`);
+        params.push(personaId);
+
+        const { rows } = await client.query(
+          `UPDATE public.personas
+              SET ${updates.join(', ')}
+            WHERE persona_id = $${idx}::uuid
+            RETURNING *`,
+          params
         );
-      }
-  
-      await client.query('COMMIT');
-      res.json({ ok: true, data: rows[0] });
+
+        if (!rows.length) {
+          const err = new Error('Persona no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
+
+        const syncRoles = body.sync_persona_roles !== false;
+        if (nuevoRolNormalizado && syncRoles) {
+          await client.query(
+            `INSERT INTO public.persona_roles (persona_id, rol, activo)
+             VALUES ($1::uuid, $2, true)
+             ON CONFLICT (persona_id, rol)
+             DO UPDATE SET activo = true`,
+            [personaId, nuevoRolNormalizado]
+          );
+        }
+
+        return rows[0];
+      });
+
+      return res.json({ ok: true, data: updated });
     } catch (err) {
-      await client.query('ROLLBACK');
-      res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
-  
 
   router.post('/:personaId/matricular', async (req, res) => {
     const { personaId } = req.params;
-    return ejecutarMatriculaPersona(personaId, req.body || {}, res);
+    return ejecutarMatriculaPersona(personaId, req.body || {}, req, res);
   });
 
   router.post('/:personaId/asignar-docente', async (req, res) => {
@@ -2251,94 +2398,96 @@ function createPersonasRouter(pool) {
     }
 
     const body = req.body || {};
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+    const idLimpio = String(personaId).trim();
 
     try {
-      await client.query('BEGIN');
+      const docente = await withTenantTransaction(pool, txCtx, async (client) => {
+        const pRes = await client.query(
+          `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
+          [idLimpio]
+        );
+        if (!pRes.rows.length) {
+          const err = new Error('Persona no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      const pRes = await client.query(
-        `SELECT * FROM public.personas WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
-      );
-      if (!pRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Persona no encontrada' });
-      }
+        const dExist = await client.query(
+          `SELECT * FROM public.docentes WHERE persona_id = $1::uuid LIMIT 1`,
+          [idLimpio]
+        );
 
-      const dExist = await client.query(
-        `SELECT * FROM public.docentes WHERE persona_id = $1::uuid LIMIT 1`,
-        [String(personaId).trim()]
-      );
+        let docRow;
+        if (dExist.rows.length) {
+          const updD = await client.query(
+            `UPDATE public.docentes
+             SET grado_academico = COALESCE($1, grado_academico),
+                 especialidad = COALESCE($2, especialidad),
+                 tipo_contratacion = COALESCE($3, tipo_contratacion),
+                 estatus = COALESCE($4, estatus),
+                 updated_at = NOW()
+             WHERE docente_id = $5::uuid
+             RETURNING *`,
+            [
+              body.grado_academico !== undefined ? limpiarTexto(body.grado_academico, 120) : null,
+              body.especialidad !== undefined ? limpiarTexto(body.especialidad, 180) : null,
+              body.tipo_contratacion !== undefined ? limpiarTexto(body.tipo_contratacion, 60) : null,
+              body.estatus_docente !== undefined ? limpiarTexto(body.estatus_docente, 30) : 'activo',
+              dExist.rows[0].docente_id
+            ]
+          );
+          docRow = updD.rows[0];
+        } else {
+          const numeroEmpleado = limpiarTexto(body.numero_empleado, 40) || generarNumeroEmpleado('DOC');
+          const insD = await client.query(
+            `INSERT INTO public.docentes (
+               persona_id, numero_empleado, grado_academico, especialidad, tipo_contratacion, estatus
+             )
+             VALUES ($1::uuid, $2, $3, $4, $5, 'activo')
+             RETURNING *`,
+            [
+              idLimpio,
+              numeroEmpleado,
+              limpiarTexto(body.grado_academico, 120),
+              limpiarTexto(body.especialidad, 180),
+              limpiarTexto(body.tipo_contratacion, 60) || 'asignatura'
+            ]
+          );
+          docRow = insD.rows[0];
+        }
 
-      let docente;
-      if (dExist.rows.length) {
-        const updD = await client.query(
-          `UPDATE public.docentes
-           SET grado_academico = COALESCE($1, grado_academico),
-               especialidad = COALESCE($2, especialidad),
-               tipo_contratacion = COALESCE($3, tipo_contratacion),
-               estatus = COALESCE($4, estatus),
+        await client.query(
+          `UPDATE public.personas
+           SET rol_principal = CASE WHEN rol_principal = 'alumno' THEN 'alumno_docente' ELSE 'docente' END,
                updated_at = NOW()
-           WHERE docente_id = $5::uuid
-           RETURNING *`,
-          [
-            body.grado_academico !== undefined ? limpiarTexto(body.grado_academico, 120) : null,
-            body.especialidad !== undefined ? limpiarTexto(body.especialidad, 180) : null,
-            body.tipo_contratacion !== undefined ? limpiarTexto(body.tipo_contratacion, 60) : null,
-            body.estatus_docente !== undefined ? limpiarTexto(body.estatus_docente, 30) : 'activo',
-            dExist.rows[0].docente_id
-          ]
+           WHERE persona_id = $1::uuid`,
+          [idLimpio]
         );
-        docente = updD.rows[0];
-      } else {
-        const numeroEmpleado = limpiarTexto(body.numero_empleado, 40) || generarNumeroEmpleado('DOC');
-        const insD = await client.query(
-          `INSERT INTO public.docentes (
-             persona_id, numero_empleado, grado_academico, especialidad, tipo_contratacion, estatus
-           )
-           VALUES ($1::uuid, $2, $3, $4, $5, 'activo')
-           RETURNING *`,
-          [
-            String(personaId).trim(),
-            numeroEmpleado,
-            limpiarTexto(body.grado_academico, 120),
-            limpiarTexto(body.especialidad, 180),
-            limpiarTexto(body.tipo_contratacion, 60) || 'asignatura'
-          ]
-        );
-        docente = insD.rows[0];
-      }
 
-      await client.query(
-        `UPDATE public.personas
-         SET rol_principal = CASE WHEN rol_principal = 'alumno' THEN 'alumno_docente' ELSE 'docente' END,
-             updated_at = NOW()
-         WHERE persona_id = $1::uuid`,
-        [String(personaId).trim()]
-      );
+        await registrarBitacora(client, {
+          accion: 'asignar_docente',
+          entidad: 'docentes',
+          registroId: docRow.docente_id,
+          usuarioActor: body.usuario_actor,
+          detalle: { persona_id: personaId }
+        });
 
-      await registrarBitacora(client, {
-        accion: 'asignar_docente',
-        entidad: 'docentes',
-        registroId: docente.docente_id,
-        usuarioActor: body.usuario_actor,
-        detalle: { persona_id: personaId }
+        return docRow;
       });
-
-      await client.query('COMMIT');
 
       return res.status(201).json({
         ok: true,
         data: docente
       });
     } catch (err) {
-      await client.query('ROLLBACK');
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe un docente con ese número de empleado' });
       }
-      return res.status(500).json({ ok: false, error: err.message });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
 

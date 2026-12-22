@@ -1,8 +1,54 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const { withTenantTransaction, assertValidUuid } = require('../middleware/tenantContext');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  return { tenantId: null, isMatrixAdmin: allowPublicRead, failClosed: !allowPublicRead };
+}
+
+function handleTxError(res, err, routeLabel) {
+  console.error(`Error en ${routeLabel}:`, err);
+  if (err.code === '42501') {
+    return res.status(403).json({
+      ok: false,
+      error: 'Operación bloqueada por política RLS multi-tenant'
+    });
+  }
+  return res.status(err.statusCode || 500).json({
+    ok: false,
+    error: err.message,
+    code: err.code || null
+  });
+}
 
 module.exports = function createArchivosRouter(pool) {
   const router = express.Router();
@@ -44,12 +90,15 @@ module.exports = function createArchivosRouter(pool) {
     }
 
     try {
-      const { rows } = await pool.query(
-        `SELECT archivo_digital_url
-         FROM public.expediente_alumno
-         WHERE expediente_id = $1::uuid`,
-        [String(expedienteId).trim()]
-      );
+      const rows = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        const { rows: r } = await client.query(
+          `SELECT archivo_digital_url
+           FROM public.expediente_alumno
+           WHERE expediente_id = $1::uuid`,
+          [String(expedienteId).trim()]
+        );
+        return r;
+      });
 
       if (!rows.length || !rows[0].archivo_digital_url) {
         return res.status(404).json({ ok: false, error: 'Documento no encontrado en expediente' });
@@ -57,7 +106,7 @@ module.exports = function createArchivosRouter(pool) {
 
       return servirUbicacion(rows[0].archivo_digital_url, res);
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return handleTxError(res, err, 'GET /api/archivos/expediente/:expedienteId');
     }
   });
 
@@ -69,12 +118,15 @@ module.exports = function createArchivosRouter(pool) {
     }
 
     try {
-      const { rows } = await pool.query(
-        `SELECT archivo_acuerdo_url
-         FROM public.rvoes
-         WHERE rvoe_id = $1::int`,
-        [rvoeIdNum]
-      );
+      const rows = await withTenantTransaction(pool, resolverTxContext(req), async (client) => {
+        const { rows: r } = await client.query(
+          `SELECT archivo_acuerdo_url
+           FROM public.rvoes
+           WHERE rvoe_id = $1::int`,
+          [rvoeIdNum]
+        );
+        return r;
+      });
 
       if (!rows.length || !rows[0].archivo_acuerdo_url) {
         return res.status(404).json({ ok: false, error: 'Acuerdo RVOE sin archivo registrado' });
@@ -82,7 +134,7 @@ module.exports = function createArchivosRouter(pool) {
 
       return servirUbicacion(rows[0].archivo_acuerdo_url, res);
     } catch (err) {
-      return res.status(500).json({ ok: false, error: err.message });
+      return handleTxError(res, err, 'GET /api/archivos/rvoe/:rvoeId');
     }
   });
 

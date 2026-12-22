@@ -1,7 +1,53 @@
 const crypto = require('crypto');
+const { withTenantTransaction, assertValidUuid } = require('../middleware/tenantContext');
 
 const RETRY_DELAYS_MINUTES = [1, 5, 30, 120, 360, 1440]; // hasta 72h en ciclos posteriores
 const MAX_RETRY_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+  return { tenantId: null, isMatrixAdmin: allowPublicRead, failClosed: !allowPublicRead };
+}
+
+function handleTxError(res, err, routeLabel) {
+  console.error(`Error en ${routeLabel}:`, err);
+  if (err.code === '42501') {
+    return res.status(403).json({
+      ok: false,
+      error: 'Operación bloqueada por política RLS multi-tenant'
+    });
+  }
+  return res.status(err.statusCode || 500).json({
+    ok: false,
+    error: err.message,
+    code: err.code || null
+  });
+}
 
 function normalizarCodigoAlianza(rawCodigo) {
   if (!rawCodigo || typeof rawCodigo !== 'string') return '';
@@ -76,21 +122,31 @@ function createAlianzaCodigosService(pool) {
   const signingSecret = (process.env.ALIANZA_WEBHOOK_SECRET || '').trim();
   const timeoutMs = Number(process.env.ALIANZA_REQUEST_TIMEOUT_MS || 4000);
 
-  async function validarCodigo(rawCodigo) {
+  async function runDb(txContext, fn) {
+    if (txContext && typeof txContext.query === 'function') {
+      return fn(txContext);
+    }
+    const ctx = txContext || { tenantId: null, isMatrixAdmin: false, failClosed: true };
+    return withTenantTransaction(pool, ctx, fn);
+  }
+
+  async function validarCodigo(rawCodigo, txContext = null) {
     const codigo = normalizarCodigoAlianza(rawCodigo);
     if (!codigo) {
       return { ok: false, status: 400, error: 'Código requerido.' };
     }
 
     if (!baseUrl || !apiKey) {
-      await pool.query(
-        `INSERT INTO public.alianza_codigos (codigo, estado, modo_respaldo, validado_en, updated_at)
-         VALUES ($1, 'respaldo_pendiente', TRUE, NOW(), NOW())
-         ON CONFLICT (codigo) DO UPDATE
-         SET modo_respaldo = TRUE,
-             validado_en = NOW(),
-             updated_at = NOW()`,
-        [codigo]
+      await runDb(txContext, (client) =>
+        client.query(
+          `INSERT INTO public.alianza_codigos (codigo, estado, modo_respaldo, validado_en, updated_at)
+           VALUES ($1, 'respaldo_pendiente', TRUE, NOW(), NOW())
+           ON CONFLICT (codigo) DO UPDATE
+           SET modo_respaldo = TRUE,
+               validado_en = NOW(),
+               updated_at = NOW()`,
+          [codigo]
+        )
       );
 
       return {
@@ -129,38 +185,42 @@ function createAlianzaCodigosService(pool) {
         };
       }
 
-      await pool.query(
-        `INSERT INTO public.alianza_codigos (
-           codigo, estado, vence_en, reserva_hasta, escalon_individual, modo_respaldo, validado_en, updated_at
-         )
-         VALUES ($1, $2, $3::date, $4::date, $5::numeric, FALSE, NOW(), NOW())
-         ON CONFLICT (codigo) DO UPDATE
-         SET estado = EXCLUDED.estado,
-             vence_en = COALESCE(EXCLUDED.vence_en, public.alianza_codigos.vence_en),
-             reserva_hasta = COALESCE(EXCLUDED.reserva_hasta, public.alianza_codigos.reserva_hasta),
-             escalon_individual = COALESCE(EXCLUDED.escalon_individual, public.alianza_codigos.escalon_individual),
-             modo_respaldo = FALSE,
-             validado_en = NOW(),
-             updated_at = NOW()`,
-        [
-          codigo,
-          payload.estado || 'valido',
-          payload.vence || null,
-          payload.reserva_hasta || null,
-          payload.escalon_individual ?? null
-        ]
+      await runDb(txContext, (client) =>
+        client.query(
+          `INSERT INTO public.alianza_codigos (
+             codigo, estado, vence_en, reserva_hasta, escalon_individual, modo_respaldo, validado_en, updated_at
+           )
+           VALUES ($1, $2, $3::date, $4::date, $5::numeric, FALSE, NOW(), NOW())
+           ON CONFLICT (codigo) DO UPDATE
+           SET estado = EXCLUDED.estado,
+               vence_en = COALESCE(EXCLUDED.vence_en, public.alianza_codigos.vence_en),
+               reserva_hasta = COALESCE(EXCLUDED.reserva_hasta, public.alianza_codigos.reserva_hasta),
+               escalon_individual = COALESCE(EXCLUDED.escalon_individual, public.alianza_codigos.escalon_individual),
+               modo_respaldo = FALSE,
+               validado_en = NOW(),
+               updated_at = NOW()`,
+          [
+            codigo,
+            payload.estado || 'valido',
+            payload.vence || null,
+            payload.reserva_hasta || null,
+            payload.escalon_individual ?? null
+          ]
+        )
       );
 
       return { ok: true, status: 200, respaldo: false, data: payload };
     } catch (_) {
-      await pool.query(
-        `INSERT INTO public.alianza_codigos (codigo, estado, modo_respaldo, validado_en, updated_at)
-         VALUES ($1, 'respaldo_pendiente', TRUE, NOW(), NOW())
-         ON CONFLICT (codigo) DO UPDATE
-         SET modo_respaldo = TRUE,
-             validado_en = NOW(),
-             updated_at = NOW()`,
-        [codigo]
+      await runDb(txContext, (client) =>
+        client.query(
+          `INSERT INTO public.alianza_codigos (codigo, estado, modo_respaldo, validado_en, updated_at)
+           VALUES ($1, 'respaldo_pendiente', TRUE, NOW(), NOW())
+           ON CONFLICT (codigo) DO UPDATE
+           SET modo_respaldo = TRUE,
+               validado_en = NOW(),
+               updated_at = NOW()`,
+          [codigo]
+        )
       );
 
       return {
@@ -177,27 +237,29 @@ function createAlianzaCodigosService(pool) {
     }
   }
 
-  async function encolarEvento({ idEvento, tipo, codigo, ocurridoEn, datos }) {
+  async function encolarEvento({ idEvento, tipo, codigo, ocurridoEn, datos }, txContext = null) {
     const codigoLimpio = normalizarCodigoAlianza(codigo);
     const eventoId = idEvento || crypto.randomUUID();
     const datosLimpios = sanitizarDatosEvento(tipo, datos);
     const fechaEvento = ocurridoEn ? new Date(ocurridoEn) : new Date();
 
-    const { rows } = await pool.query(
-      `INSERT INTO public.alianza_eventos_cola (
-         id_evento, version, tipo, codigo, ocurrido_en, datos_json, estatus, proximo_intento_at
-       )
-       VALUES ($1, '1', $2, $3, $4::timestamptz, $5::jsonb, 'pendiente', NOW())
-       ON CONFLICT (id_evento) DO UPDATE
-       SET updated_at = NOW()
-       RETURNING *`,
-      [eventoId, tipo, codigoLimpio, fechaEvento.toISOString(), JSON.stringify(datosLimpios)]
-    );
+    return runDb(txContext, async (client) => {
+      const { rows } = await client.query(
+        `INSERT INTO public.alianza_eventos_cola (
+           id_evento, version, tipo, codigo, ocurrido_en, datos_json, estatus, proximo_intento_at
+         )
+         VALUES ($1, '1', $2, $3, $4::timestamptz, $5::jsonb, 'pendiente', NOW())
+         ON CONFLICT (id_evento) DO UPDATE
+         SET updated_at = NOW()
+         RETURNING *`,
+        [eventoId, tipo, codigoLimpio, fechaEvento.toISOString(), JSON.stringify(datosLimpios)]
+      );
 
-    return rows[0];
+      return rows[0];
+    });
   }
 
-  async function entregarEventoFila(row) {
+  async function entregarEventoFila(row, txContext = null) {
     if (!baseUrl || !signingSecret) {
       return { entregado: false, httpStatus: null, error: 'Falta ALIANZA_API_BASE_URL o ALIANZA_WEBHOOK_SECRET' };
     }
@@ -232,16 +294,18 @@ function createAlianzaCodigosService(pool) {
       });
 
       if (resp.status >= 200 && resp.status < 300) {
-        await pool.query(
-          `UPDATE public.alianza_eventos_cola
-           SET estatus = 'enviado',
-               intentos = intentos + 1,
-               ultimo_http_status = $1,
-               ultimo_error = NULL,
-               enviado_en = NOW(),
-               updated_at = NOW()
-           WHERE evento_cola_id = $2::uuid`,
-          [resp.status, row.evento_cola_id]
+        await runDb(txContext, (client) =>
+          client.query(
+            `UPDATE public.alianza_eventos_cola
+             SET estatus = 'enviado',
+                 intentos = intentos + 1,
+                 ultimo_http_status = $1,
+                 ultimo_error = NULL,
+                 enviado_en = NOW(),
+                 updated_at = NOW()
+             WHERE evento_cola_id = $2::uuid`,
+            [resp.status, row.evento_cola_id]
+          )
         );
         return { entregado: true, httpStatus: resp.status };
       }
@@ -254,26 +318,30 @@ function createAlianzaCodigosService(pool) {
       const expirado72h = Date.now() - creadoMs >= MAX_RETRY_WINDOW_MS;
 
       if (expirado72h) {
-        await pool.query(
-          `UPDATE public.alianza_eventos_cola
-           SET estatus = 'agotado',
-               intentos = $1,
-               ultimo_error = $2,
-               updated_at = NOW()
-           WHERE evento_cola_id = $3::uuid`,
-          [nuevosIntentos, err.message, row.evento_cola_id]
+        await runDb(txContext, (client) =>
+          client.query(
+            `UPDATE public.alianza_eventos_cola
+             SET estatus = 'agotado',
+                 intentos = $1,
+                 ultimo_error = $2,
+                 updated_at = NOW()
+             WHERE evento_cola_id = $3::uuid`,
+            [nuevosIntentos, err.message, row.evento_cola_id]
+          )
         );
       } else {
         const delayMin = RETRY_DELAYS_MINUTES[Math.min(nuevosIntentos - 1, RETRY_DELAYS_MINUTES.length - 1)];
-        await pool.query(
-          `UPDATE public.alianza_eventos_cola
-           SET estatus = 'error',
-               intentos = $1,
-               ultimo_error = $2,
-               proximo_intento_at = NOW() + ($3::int || ' minutes')::interval,
-               updated_at = NOW()
-           WHERE evento_cola_id = $4::uuid`,
-          [nuevosIntentos, err.message, delayMin, row.evento_cola_id]
+        await runDb(txContext, (client) =>
+          client.query(
+            `UPDATE public.alianza_eventos_cola
+             SET estatus = 'error',
+                 intentos = $1,
+                 ultimo_error = $2,
+                 proximo_intento_at = NOW() + ($3::int || ' minutes')::interval,
+                 updated_at = NOW()
+             WHERE evento_cola_id = $4::uuid`,
+            [nuevosIntentos, err.message, delayMin, row.evento_cola_id]
+          )
         );
       }
 
@@ -283,20 +351,23 @@ function createAlianzaCodigosService(pool) {
     }
   }
 
-  async function procesarColaPendientes(limit = 25) {
-    const { rows } = await pool.query(
-      `SELECT *
-       FROM public.alianza_eventos_cola
-       WHERE estatus IN ('pendiente', 'error')
-         AND proximo_intento_at <= NOW()
-       ORDER BY created_at ASC
-       LIMIT $1::int`,
-      [limit]
-    );
+  async function procesarColaPendientes(limit = 25, txContext = null) {
+    const rows = await runDb(txContext, async (client) => {
+      const { rows: r } = await client.query(
+        `SELECT *
+         FROM public.alianza_eventos_cola
+         WHERE estatus IN ('pendiente', 'error')
+           AND proximo_intento_at <= NOW()
+         ORDER BY created_at ASC
+         LIMIT $1::int`,
+        [limit]
+      );
+      return r;
+    });
 
     const resultados = [];
     for (const row of rows) {
-      const res = await entregarEventoFila(row);
+      const res = await entregarEventoFila(row, txContext);
       resultados.push({ id_evento: row.id_evento, tipo: row.tipo, ...res });
     }
     return resultados;
@@ -314,5 +385,7 @@ module.exports = {
   createAlianzaCodigosService,
   normalizarCodigoAlianza,
   firmarPayloadAlianza,
-  sanitizarDatosEvento
+  sanitizarDatosEvento,
+  resolverTxContext,
+  handleTxError
 };

@@ -1,5 +1,9 @@
 const express = require('express');
 const {
+  withTenantTransaction,
+  assertValidUuid,
+} = require('../middleware/tenantContext');
+const {
   createAlianzaCodigosService,
   normalizarCodigoAlianza
 } = require('../services/alianzaCodigos.service');
@@ -37,6 +41,55 @@ function normalizarBooleano(val, fallback = true) {
   if (['true', '1', 'si', 'sí', 'yes'].includes(s)) return true;
   if (['false', '0', 'no'].includes(s)) return false;
   return fallback;
+}
+
+function esTenantRestringido(req) {
+  if (req?.tenantAuthMode !== 'api_key' || !req?.tenant?.franquicia_id) {
+    return false;
+  }
+  const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+  return !scopes.includes('*');
+}
+
+function resolverTxContext(req, explicitFranquiciaId = null, { allowPublicRead = false } = {}) {
+  if (explicitFranquiciaId) {
+    return {
+      tenantId: assertValidUuid(String(explicitFranquiciaId), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+
+  if (req?.db && typeof req.db.runInTenantTx === 'function') {
+    if (req.db.isMatrixAdmin) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    if (req.db.tenantId) {
+      return {
+        tenantId: assertValidUuid(String(req.db.tenantId), 'franquicia_id'),
+        isMatrixAdmin: false,
+        failClosed: false
+      };
+    }
+  }
+
+  if (req?.tenantAuthMode === 'api_key' && req?.tenant?.franquicia_id) {
+    const scopes = Array.isArray(req.tenant.scopes) ? req.tenant.scopes : [];
+    if (scopes.includes('*')) {
+      return { tenantId: null, isMatrixAdmin: true, failClosed: false };
+    }
+    return {
+      tenantId: assertValidUuid(String(req.tenant.franquicia_id), 'franquicia_id'),
+      isMatrixAdmin: false,
+      failClosed: false
+    };
+  }
+
+  return {
+    tenantId: null,
+    isMatrixAdmin: allowPublicRead,
+    failClosed: !allowPublicRead
+  };
 }
 
 function calcularDescuentoBeca({ montoBruto, tipoDescuento, valorDescuento }) {
@@ -268,59 +321,64 @@ module.exports = function createFinanzasRouter(pool) {
   // 1. RESUMEN / TABLERO FINANCIERO
   // ==========================================================================
 
-  router.get('/resumen', async (_req, res) => {
+  router.get('/resumen', async (req, res) => {
+    const txCtx = resolverTxContext(req);
     try {
-      const [cargosRes, pagosRes, becasRes, conveniosRes, morososRes] = await Promise.all([
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_cargos,
-            COALESCE(SUM(monto_bruto), 0)::numeric(12,2) AS total_bruto,
-            COALESCE(SUM(descuento_beca), 0)::numeric(12,2) AS total_becas,
-            COALESCE(SUM(recargos), 0)::numeric(12,2) AS total_recargos,
-            COALESCE(SUM(monto_neto), 0)::numeric(12,2) AS total_neto,
-            COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus <> 'cancelado'), 0)::numeric(12,2) AS cartera_por_cobrar,
-            COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus = 'vencido'), 0)::numeric(12,2) AS cartera_vencida
-          FROM public.cargos_alumno
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*) FILTER (WHERE estatus = 'aplicado')::int AS total_pagos_aplicados,
-            COALESCE(SUM(monto_pagado) FILTER (WHERE estatus = 'aplicado'), 0)::numeric(12,2) AS total_recaudado
-          FROM public.pagos_alumno
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_becas_catalogo,
-            COUNT(*) FILTER (WHERE activo = TRUE)::int AS becas_activas
-          FROM public.becas_apoyos
-        `),
-        pool.query(`
-          SELECT
-            COUNT(*)::int AS total_convenios,
-            COUNT(*) FILTER (WHERE estatus = 'activo')::int AS convenios_activos,
-            COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus = 'activo'), 0)::numeric(12,2) AS saldo_en_convenio
-          FROM public.convenios_pago_alumno
-        `),
-        pool.query(`
-          SELECT COUNT(DISTINCT inscripcion_id)::int AS alumnos_en_adeudo
-          FROM public.cargos_alumno
-          WHERE saldo_pendiente > 0 AND estatus <> 'cancelado'
-        `)
-      ]);
+      const data = await withTenantTransaction(pool, txCtx, async (client) => {
+        const [cargosRes, pagosRes, becasRes, conveniosRes, morososRes] = await Promise.all([
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_cargos,
+              COALESCE(SUM(monto_bruto), 0)::numeric(12,2) AS total_bruto,
+              COALESCE(SUM(descuento_beca), 0)::numeric(12,2) AS total_becas,
+              COALESCE(SUM(recargos), 0)::numeric(12,2) AS total_recargos,
+              COALESCE(SUM(monto_neto), 0)::numeric(12,2) AS total_neto,
+              COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus <> 'cancelado'), 0)::numeric(12,2) AS cartera_por_cobrar,
+              COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus = 'vencido'), 0)::numeric(12,2) AS cartera_vencida
+            FROM public.cargos_alumno
+          `),
+          client.query(`
+            SELECT
+              COUNT(*) FILTER (WHERE estatus = 'aplicado')::int AS total_pagos_aplicados,
+              COALESCE(SUM(monto_pagado) FILTER (WHERE estatus = 'aplicado'), 0)::numeric(12,2) AS total_recaudado
+            FROM public.pagos_alumno
+          `),
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_becas_catalogo,
+              COUNT(*) FILTER (WHERE activo = TRUE)::int AS becas_activas
+            FROM public.becas_apoyos
+          `),
+          client.query(`
+            SELECT
+              COUNT(*)::int AS total_convenios,
+              COUNT(*) FILTER (WHERE estatus = 'activo')::int AS convenios_activos,
+              COALESCE(SUM(saldo_pendiente) FILTER (WHERE estatus = 'activo'), 0)::numeric(12,2) AS saldo_en_convenio
+            FROM public.convenios_pago_alumno
+          `),
+          client.query(`
+            SELECT COUNT(DISTINCT inscripcion_id)::int AS alumnos_en_adeudo
+            FROM public.cargos_alumno
+            WHERE saldo_pendiente > 0 AND estatus <> 'cancelado'
+          `)
+        ]);
 
-      return res.json({
-        ok: true,
-        data: {
+        return {
           ...cargosRes.rows[0],
           ...pagosRes.rows[0],
           ...becasRes.rows[0],
           ...conveniosRes.rows[0],
           ...morososRes.rows[0]
-        }
+        };
       });
+
+      return res.json({ ok: true, data });
     } catch (err) {
       console.error('Error en GET /api/finanzas/resumen:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -328,11 +386,15 @@ module.exports = function createFinanzasRouter(pool) {
   // 2. CONCEPTOS DE COBRO
   // ==========================================================================
 
-  router.get('/conceptos', async (_req, res) => {
+  router.get('/conceptos', async (req, res) => {
+    const txCtx = resolverTxContext(req, null, { allowPublicRead: true });
     try {
-      const { rows } = await pool.query(
-        `SELECT * FROM public.conceptos_cobro ORDER BY activo DESC, nombre_concepto ASC`
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT * FROM public.conceptos_cobro ORDER BY activo DESC, nombre_concepto ASC`
+        );
+        return result.rows;
+      });
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/conceptos:', err);
@@ -357,23 +419,30 @@ module.exports = function createFinanzasRouter(pool) {
     const moneda = (limpiarTexto(body.moneda, 10) || 'MXN').toUpperCase();
     const aplicaBeca = normalizarBooleano(body.aplica_beca, true);
     const activo = normalizarBooleano(body.activo, true);
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `INSERT INTO public.conceptos_cobro (
-           clave_concepto, nombre_concepto, tipo_concepto, monto_base, moneda, aplica_beca, activo
-         )
-         VALUES ($1, $2, $3, $4::numeric, $5, $6, $7)
-         RETURNING *`,
-        [claveConcepto.toUpperCase(), nombreConcepto, tipoConcepto, montoBase, moneda, aplicaBeca, activo]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `INSERT INTO public.conceptos_cobro (
+             clave_concepto, nombre_concepto, tipo_concepto, monto_base, moneda, aplica_beca, activo
+           )
+           VALUES ($1, $2, $3, $4::numeric, $5, $6, $7)
+           RETURNING *`,
+          [claveConcepto.toUpperCase(), nombreConcepto, tipoConcepto, montoBase, moneda, aplicaBeca, activo]
+        );
+        return result.rows;
+      });
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe un concepto con esa clave_concepto' });
       }
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
       console.error('Error en POST /api/finanzas/conceptos:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -381,19 +450,23 @@ module.exports = function createFinanzasRouter(pool) {
   // 3. BECAS Y APOYOS
   // ==========================================================================
 
-  router.get('/becas', async (_req, res) => {
+  router.get('/becas', async (req, res) => {
+    const txCtx = resolverTxContext(req, null, { allowPublicRead: true });
     try {
-      const { rows } = await pool.query(
-        `SELECT b.*,
-                COALESCE(a.total_asignaciones, 0)::int AS total_asignaciones
-         FROM public.becas_apoyos b
-         LEFT JOIN (
-           SELECT beca_id, COUNT(*) AS total_asignaciones
-           FROM public.becas_alumno
-           GROUP BY beca_id
-         ) a ON a.beca_id = b.beca_id
-         ORDER BY b.activo DESC NULLS LAST, b.nombre_beca ASC`
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT b.*,
+                  COALESCE(a.total_asignaciones, 0)::int AS total_asignaciones
+           FROM public.becas_apoyos b
+           LEFT JOIN (
+             SELECT beca_id, COUNT(*) AS total_asignaciones
+             FROM public.becas_alumno
+             GROUP BY beca_id
+           ) a ON a.beca_id = b.beca_id
+           ORDER BY b.activo DESC NULLS LAST, b.nombre_beca ASC`
+        );
+        return result.rows;
+      });
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/becas:', err);
@@ -419,23 +492,30 @@ module.exports = function createFinanzasRouter(pool) {
       ? normalizarNumero(body.promedio_minimo, null)
       : null;
     const activo = normalizarBooleano(body.activo ?? body.activa, true);
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `INSERT INTO public.becas_apoyos (
-           clave_beca, nombre_beca, tipo_descuento, valor_descuento, promedio_minimo, activo
-         )
-         VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6)
-         RETURNING *`,
-        [claveBeca.toUpperCase(), nombreBeca, tipoDescuento, valorDescuento, promedioMinimo, activo]
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `INSERT INTO public.becas_apoyos (
+             clave_beca, nombre_beca, tipo_descuento, valor_descuento, promedio_minimo, activo
+           )
+           VALUES ($1, $2, $3, $4::numeric, $5::numeric, $6)
+           RETURNING *`,
+          [claveBeca.toUpperCase(), nombreBeca, tipoDescuento, valorDescuento, promedioMinimo, activo]
+        );
+        return result.rows;
+      });
       return res.status(201).json({ ok: true, data: rows[0] });
     } catch (err) {
       if (err.code === '23505') {
         return res.status(409).json({ ok: false, error: 'Ya existe una beca con esa clave_beca' });
       }
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
       console.error('Error en POST /api/finanzas/becas:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -453,115 +533,118 @@ module.exports = function createFinanzasRouter(pool) {
       });
     }
 
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
-
-      const insRes = await client.query(
-        `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
-        [inscripcionId]
-      );
-      if (!insRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
-
-      const becaRes = await client.query(
-        `SELECT * FROM public.becas_apoyos WHERE beca_id = $1::uuid`,
-        [becaId]
-      );
-      if (!becaRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Beca no encontrada' });
-      }
-      const beca = becaRes.rows[0];
-
-      const porcentajeAutorizado = body.porcentaje_autorizado !== undefined && String(body.porcentaje_autorizado).trim() !== ''
-        ? Math.max(0, Math.min(100, normalizarNumero(body.porcentaje_autorizado, 0)))
-        : (beca.tipo_descuento === 'porcentaje' ? Number(beca.valor_descuento || 0) : 0);
-
-      const montoAutorizado = body.monto_autorizado !== undefined && String(body.monto_autorizado).trim() !== ''
-        ? Math.max(0, normalizarNumero(body.monto_autorizado, 0))
-        : (beca.tipo_descuento === 'monto_fijo' ? Number(beca.valor_descuento || 0) : 0);
-
-      const { rows } = await client.query(
-        `INSERT INTO public.becas_alumno (
-           inscripcion_id, beca_id, ciclo_id, porcentaje_autorizado, monto_autorizado,
-           estatus, fecha_asignacion, observaciones
-         )
-         VALUES ($1::uuid, $2::uuid, $3::uuid, $4::numeric, $5::numeric, 'activa', CURRENT_DATE, $6)
-         RETURNING *`,
-        [
-          inscripcionId,
-          becaId,
-          cicloId,
-          porcentajeAutorizado,
-          montoAutorizado,
-          limpiarTexto(body.observaciones, 500)
-        ]
-      );
-
-      let cargosActualizados = 0;
-      if (recalcularCargos) {
-        const cargosRes = await client.query(
-          `SELECT c.cargo_id, c.monto_bruto, c.recargos, c.monto_pagado,
-                  COALESCE(cc.aplica_beca, TRUE) AS aplica_beca
-           FROM public.cargos_alumno c
-           LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
-           WHERE c.inscripcion_id = $1::uuid
-             AND c.estatus <> 'cancelado'`,
+      const resultado = await withTenantTransaction(pool, txCtx, async (client) => {
+        const insRes = await client.query(
+          `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
           [inscripcionId]
         );
-
-        for (const cargo of cargosRes.rows) {
-          if (!cargo.aplica_beca) continue;
-          const bruto = Number(cargo.monto_bruto || 0);
-          const recargos = Number(cargo.recargos || 0);
-          const pagado = Number(cargo.monto_pagado || 0);
-
-          const desc = beca.tipo_descuento === 'monto_fijo'
-            ? calcularDescuentoBeca({ montoBruto: bruto, tipoDescuento: 'monto_fijo', valorDescuento: montoAutorizado || beca.valor_descuento })
-            : calcularDescuentoBeca({ montoBruto: bruto, tipoDescuento: 'porcentaje', valorDescuento: porcentajeAutorizado || beca.valor_descuento });
-
-          const neto = Number(Math.max(0, bruto - desc + recargos).toFixed(2));
-          const saldo = Number(Math.max(0, neto - pagado).toFixed(2));
-          const nuevoEstatus = saldo <= 0 ? 'pagado' : (pagado > 0 ? 'parcial' : 'pendiente');
-
-          await client.query(
-            `UPDATE public.cargos_alumno
-             SET descuento_beca = $1::numeric,
-                 monto_neto = $2::numeric,
-                 saldo_pendiente = $3::numeric,
-                 estatus = $4,
-                 updated_at = NOW()
-             WHERE cargo_id = $5::uuid`,
-            [desc, neto, saldo, nuevoEstatus, cargo.cargo_id]
-          );
-          cargosActualizados += 1;
+        if (!insRes.rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
         }
-      }
 
-      await registrarBitacora(client, {
-        accion: 'asignar_beca',
-        entidad: 'becas_alumno',
-        registroId: rows[0].beca_alumno_id,
-        usuarioActor: body.usuario_actor,
-        detalle: { inscripcion_id: inscripcionId, beca_id: becaId, cargos_actualizados: cargosActualizados }
+        const becaRes = await client.query(
+          `SELECT * FROM public.becas_apoyos WHERE beca_id = $1::uuid`,
+          [becaId]
+        );
+        if (!becaRes.rows.length) {
+          const err = new Error('Beca no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
+        const beca = becaRes.rows[0];
+
+        const porcentajeAutorizado = body.porcentaje_autorizado !== undefined && String(body.porcentaje_autorizado).trim() !== ''
+          ? Math.max(0, Math.min(100, normalizarNumero(body.porcentaje_autorizado, 0)))
+          : (beca.tipo_descuento === 'porcentaje' ? Number(beca.valor_descuento || 0) : 0);
+
+        const montoAutorizado = body.monto_autorizado !== undefined && String(body.monto_autorizado).trim() !== ''
+          ? Math.max(0, normalizarNumero(body.monto_autorizado, 0))
+          : (beca.tipo_descuento === 'monto_fijo' ? Number(beca.valor_descuento || 0) : 0);
+
+        const { rows } = await client.query(
+          `INSERT INTO public.becas_alumno (
+             inscripcion_id, beca_id, ciclo_id, porcentaje_autorizado, monto_autorizado,
+             estatus, fecha_asignacion, observaciones
+           )
+           VALUES ($1::uuid, $2::uuid, $3::uuid, $4::numeric, $5::numeric, 'activa', CURRENT_DATE, $6)
+           RETURNING *`,
+          [
+            inscripcionId,
+            becaId,
+            cicloId,
+            porcentajeAutorizado,
+            montoAutorizado,
+            limpiarTexto(body.observaciones, 500)
+          ]
+        );
+
+        let cargosActualizados = 0;
+        if (recalcularCargos) {
+          const cargosRes = await client.query(
+            `SELECT c.cargo_id, c.monto_bruto, c.recargos, c.monto_pagado,
+                    COALESCE(cc.aplica_beca, TRUE) AS aplica_beca
+             FROM public.cargos_alumno c
+             LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
+             WHERE c.inscripcion_id = $1::uuid
+               AND c.estatus <> 'cancelado'`,
+            [inscripcionId]
+          );
+
+          for (const cargo of cargosRes.rows) {
+            if (!cargo.aplica_beca) continue;
+            const bruto = Number(cargo.monto_bruto || 0);
+            const recargos = Number(cargo.recargos || 0);
+            const pagado = Number(cargo.monto_pagado || 0);
+
+            const desc = beca.tipo_descuento === 'monto_fijo'
+              ? calcularDescuentoBeca({ montoBruto: bruto, tipoDescuento: 'monto_fijo', valorDescuento: montoAutorizado || beca.valor_descuento })
+              : calcularDescuentoBeca({ montoBruto: bruto, tipoDescuento: 'porcentaje', valorDescuento: porcentajeAutorizado || beca.valor_descuento });
+
+            const neto = Number(Math.max(0, bruto - desc + recargos).toFixed(2));
+            const saldo = Number(Math.max(0, neto - pagado).toFixed(2));
+            const nuevoEstatus = saldo <= 0 ? 'pagado' : (pagado > 0 ? 'parcial' : 'pendiente');
+
+            await client.query(
+              `UPDATE public.cargos_alumno
+               SET descuento_beca = $1::numeric,
+                   monto_neto = $2::numeric,
+                   saldo_pendiente = $3::numeric,
+                   estatus = $4,
+                   updated_at = NOW()
+               WHERE cargo_id = $5::uuid`,
+              [desc, neto, saldo, nuevoEstatus, cargo.cargo_id]
+            );
+            cargosActualizados += 1;
+          }
+        }
+
+        await registrarBitacora(client, {
+          accion: 'asignar_beca',
+          entidad: 'becas_alumno',
+          registroId: rows[0].beca_alumno_id,
+          usuarioActor: body.usuario_actor,
+          detalle: { inscripcion_id: inscripcionId, beca_id: becaId, cargos_actualizados: cargosActualizados }
+        });
+
+        return { data: rows[0], cargos_actualizados: cargosActualizados };
       });
-
-      await client.query('COMMIT');
 
       return res.status(201).json({
         ok: true,
-        data: rows[0],
-        cargos_actualizados: cargosActualizados
+        data: resultado.data,
+        cargos_actualizados: resultado.cargos_actualizados
       });
     } catch (err) {
-      await client.query('ROLLBACK');
       console.error('Error en POST /api/finanzas/becas/asignar:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -573,6 +656,11 @@ module.exports = function createFinanzasRouter(pool) {
     const { inscripcion_id = '', estatus = '', solo_adeudo = '', q = '' } = req.query || {};
     const condiciones = [];
     const valores = [];
+
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
 
     if (esUuid(inscripcion_id)) {
       valores.push(String(inscripcion_id).trim());
@@ -602,37 +690,44 @@ module.exports = function createFinanzasRouter(pool) {
     }
 
     const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `SELECT
-           c.*,
-           cc.clave_concepto,
-           cc.nombre_concepto,
-           cc.moneda,
-           a.alumno_id,
-           a.matricula,
-           p.persona_id,
-           p.nombre,
-           p.apellido_paterno,
-           p.apellido_materno,
-           p.email_personal,
-           pe.nombre_plan
-         FROM public.cargos_alumno c
-         LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
-         LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = c.inscripcion_id
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         ${where}
-         ORDER BY c.fecha_vencimiento ASC NULLS LAST, c.created_at DESC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT
+             c.*,
+             cc.clave_concepto,
+             cc.nombre_concepto,
+             cc.moneda,
+             a.alumno_id,
+             a.matricula,
+             p.persona_id,
+             p.nombre,
+             p.apellido_paterno,
+             p.apellido_materno,
+             p.email_personal,
+             pe.nombre_plan
+           FROM public.cargos_alumno c
+           LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
+           LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = c.inscripcion_id
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           ${where}
+           ORDER BY c.fecha_vencimiento ASC NULLS LAST, c.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/cargos:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -646,123 +741,126 @@ module.exports = function createFinanzasRouter(pool) {
       return res.status(400).json({ ok: false, error: 'inscripcion_id válido es obligatorio' });
     }
 
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
-
-      const insRes = await client.query(
-        `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
-        [inscripcionId]
-      );
-      if (!insRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
-
-      let concepto = null;
-      if (conceptoId !== null) {
-        const cRes = await client.query(
-          `SELECT * FROM public.conceptos_cobro WHERE concepto_id = $1::int`,
-          [conceptoId]
-        );
-        if (!cRes.rows.length) {
-          await client.query('ROLLBACK');
-          return res.status(404).json({ ok: false, error: 'Concepto de cobro no encontrado' });
-        }
-        concepto = cRes.rows[0];
-      }
-
-      const montoBruto = body.monto_bruto !== undefined && String(body.monto_bruto).trim() !== ''
-        ? Math.max(0, normalizarNumero(body.monto_bruto, 0))
-        : Number(concepto?.monto_base || 0);
-
-      const recargos = Math.max(0, normalizarNumero(body.recargos, 0));
-
-      let descuentoBeca = body.descuento_beca !== undefined && String(body.descuento_beca).trim() !== ''
-        ? Math.max(0, normalizarNumero(body.descuento_beca, 0))
-        : 0;
-
-      if (descuentoBeca === 0 && (concepto ? concepto.aplica_beca !== false : true)) {
-        const becaActivaRes = await client.query(
-          `SELECT ba.*, b.tipo_descuento, b.valor_descuento
-           FROM public.becas_alumno ba
-           JOIN public.becas_apoyos b ON b.beca_id = ba.beca_id
-           WHERE ba.inscripcion_id = $1::uuid
-             AND ba.estatus = 'activa'
-           ORDER BY ba.created_at DESC
-           LIMIT 1`,
+      const cargoCreado = await withTenantTransaction(pool, txCtx, async (client) => {
+        const insRes = await client.query(
+          `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
           [inscripcionId]
         );
-
-        if (becaActivaRes.rows.length) {
-          const ba = becaActivaRes.rows[0];
-          descuentoBeca = ba.tipo_descuento === 'monto_fijo'
-            ? calcularDescuentoBeca({
-                montoBruto,
-                tipoDescuento: 'monto_fijo',
-                valorDescuento: ba.monto_autorizado || ba.valor_descuento
-              })
-            : calcularDescuentoBeca({
-                montoBruto,
-                tipoDescuento: 'porcentaje',
-                valorDescuento: ba.porcentaje_autorizado || ba.valor_descuento
-              });
+        if (!insRes.rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
         }
-      }
 
-      const montoNeto = Number(Math.max(0, montoBruto - descuentoBeca + recargos).toFixed(2));
-      const saldoPendiente = montoNeto;
-      const descripcionCargo = limpiarTexto(body.descripcion_cargo, 220)
-        || concepto?.nombre_concepto
-        || 'Cargo académico';
-      const periodoReferencia = limpiarTexto(body.periodo_referencia, 80);
-      const fechaVencimiento = limpiarTexto(body.fecha_vencimiento, 30);
+        let concepto = null;
+        if (conceptoId !== null) {
+          const cRes = await client.query(
+            `SELECT * FROM public.conceptos_cobro WHERE concepto_id = $1::int`,
+            [conceptoId]
+          );
+          if (!cRes.rows.length) {
+            const err = new Error('Concepto de cobro no encontrado');
+            err.statusCode = 404;
+            throw err;
+          }
+          concepto = cRes.rows[0];
+        }
 
-      const { rows } = await client.query(
-        `INSERT INTO public.cargos_alumno (
-           inscripcion_id, concepto_id, ciclo_id, descripcion_cargo, periodo_referencia,
-           monto_bruto, descuento_beca, recargos, monto_neto, monto_pagado, saldo_pendiente,
-           fecha_vencimiento, estatus
-         )
-         VALUES (
-           $1::uuid, $2::int, $3::int, $4, $5,
-           $6::numeric, $7::numeric, $8::numeric, $9::numeric, 0, $10::numeric,
-           COALESCE($11::date, CURRENT_DATE + INTERVAL '15 days'),
-           CASE WHEN $10::numeric <= 0 THEN 'pagado' ELSE 'pendiente' END
-         )
-         RETURNING *`,
-        [
-          inscripcionId,
-          conceptoId,
-          cicloId,
-          descripcionCargo,
-          periodoReferencia,
-          montoBruto,
-          descuentoBeca,
-          recargos,
-          montoNeto,
-          saldoPendiente,
-          fechaVencimiento
-        ]
-      );
+        const montoBruto = body.monto_bruto !== undefined && String(body.monto_bruto).trim() !== ''
+          ? Math.max(0, normalizarNumero(body.monto_bruto, 0))
+          : Number(concepto?.monto_base || 0);
 
-      await registrarBitacora(client, {
-        accion: 'crear_cargo',
-        entidad: 'cargos_alumno',
-        registroId: rows[0].cargo_id,
-        usuarioActor: body.usuario_actor,
-        detalle: { inscripcion_id: inscripcionId, monto_neto: montoNeto }
+        const recargos = Math.max(0, normalizarNumero(body.recargos, 0));
+
+        let descuentoBeca = body.descuento_beca !== undefined && String(body.descuento_beca).trim() !== ''
+          ? Math.max(0, normalizarNumero(body.descuento_beca, 0))
+          : 0;
+
+        if (descuentoBeca === 0 && (concepto ? concepto.aplica_beca !== false : true)) {
+          const becaActivaRes = await client.query(
+            `SELECT ba.*, b.tipo_descuento, b.valor_descuento
+             FROM public.becas_alumno ba
+             JOIN public.becas_apoyos b ON b.beca_id = ba.beca_id
+             WHERE ba.inscripcion_id = $1::uuid
+               AND ba.estatus = 'activa'
+             ORDER BY ba.created_at DESC
+             LIMIT 1`,
+            [inscripcionId]
+          );
+
+          if (becaActivaRes.rows.length) {
+            const ba = becaActivaRes.rows[0];
+            descuentoBeca = ba.tipo_descuento === 'monto_fijo'
+              ? calcularDescuentoBeca({
+                  montoBruto,
+                  tipoDescuento: 'monto_fijo',
+                  valorDescuento: ba.monto_autorizado || ba.valor_descuento
+                })
+              : calcularDescuentoBeca({
+                  montoBruto,
+                  tipoDescuento: 'porcentaje',
+                  valorDescuento: ba.porcentaje_autorizado || ba.valor_descuento
+                });
+          }
+        }
+
+        const montoNeto = Number(Math.max(0, montoBruto - descuentoBeca + recargos).toFixed(2));
+        const saldoPendiente = montoNeto;
+        const descripcionCargo = limpiarTexto(body.descripcion_cargo, 220)
+          || concepto?.nombre_concepto
+          || 'Cargo académico';
+        const periodoReferencia = limpiarTexto(body.periodo_referencia, 80);
+        const fechaVencimiento = limpiarTexto(body.fecha_vencimiento, 30);
+
+        const { rows } = await client.query(
+          `INSERT INTO public.cargos_alumno (
+             inscripcion_id, concepto_id, ciclo_id, descripcion_cargo, periodo_referencia,
+             monto_bruto, descuento_beca, recargos, monto_neto, monto_pagado, saldo_pendiente,
+             fecha_vencimiento, estatus
+           )
+           VALUES (
+             $1::uuid, $2::int, $3::int, $4, $5,
+             $6::numeric, $7::numeric, $8::numeric, $9::numeric, 0, $10::numeric,
+             COALESCE($11::date, CURRENT_DATE + INTERVAL '15 days'),
+             CASE WHEN $10::numeric <= 0 THEN 'pagado' ELSE 'pendiente' END
+           )
+           RETURNING *`,
+          [
+            inscripcionId,
+            conceptoId,
+            cicloId,
+            descripcionCargo,
+            periodoReferencia,
+            montoBruto,
+            descuentoBeca,
+            recargos,
+            montoNeto,
+            saldoPendiente,
+            fechaVencimiento
+          ]
+        );
+
+        await registrarBitacora(client, {
+          accion: 'crear_cargo',
+          entidad: 'cargos_alumno',
+          registroId: rows[0].cargo_id,
+          usuarioActor: body.usuario_actor,
+          detalle: { inscripcion_id: inscripcionId, monto_neto: montoNeto }
+        });
+
+        return rows[0];
       });
 
-      await client.query('COMMIT');
-
-      return res.status(201).json({ ok: true, data: rows[0] });
+      return res.status(201).json({ ok: true, data: cargoCreado });
     } catch (err) {
-      await client.query('ROLLBACK');
       console.error('Error en POST /api/finanzas/cargos:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -772,81 +870,83 @@ module.exports = function createFinanzasRouter(pool) {
       return res.status(400).json({ ok: false, error: 'inscripcionId inválido' });
     }
 
+    const txCtx = resolverTxContext(req);
+    const idLimpio = String(inscripcionId).trim();
+
     try {
-      const insRes = await pool.query(
-        `SELECT ip.*,
-                a.matricula,
-                p.persona_id,
-                p.nombre,
-                p.apellido_paterno,
-                p.apellido_materno,
-                p.email_personal,
-                pe.nombre_plan,
-                pe.clave_plan
-         FROM public.inscripciones_programa ip
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         WHERE ip.inscripcion_id = $1::uuid`,
-        [String(inscripcionId).trim()]
-      );
+      const payload = await withTenantTransaction(pool, txCtx, async (client) => {
+        const insRes = await client.query(
+          `SELECT ip.*,
+                  a.matricula,
+                  p.persona_id,
+                  p.nombre,
+                  p.apellido_paterno,
+                  p.apellido_materno,
+                  p.email_personal,
+                  pe.nombre_plan,
+                  pe.clave_plan
+           FROM public.inscripciones_programa ip
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           WHERE ip.inscripcion_id = $1::uuid`,
+          [idLimpio]
+        );
 
-      if (!insRes.rows.length) {
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
+        if (!insRes.rows.length) {
+          return null;
+        }
 
-      const [cargosRes, pagosRes, becasRes, conveniosRes] = await Promise.all([
-        pool.query(
-          `SELECT c.*, cc.clave_concepto, cc.nombre_concepto
-           FROM public.cargos_alumno c
-           LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
-           WHERE c.inscripcion_id = $1::uuid
-           ORDER BY c.fecha_vencimiento ASC NULLS LAST, c.created_at ASC`,
-          [String(inscripcionId).trim()]
-        ),
-        pool.query(
-          `SELECT p.*, c.descripcion_cargo
-           FROM public.pagos_alumno p
-           LEFT JOIN public.cargos_alumno c ON c.cargo_id = p.cargo_id
-           WHERE p.inscripcion_id = $1::uuid
-           ORDER BY p.fecha_pago DESC, p.created_at DESC`,
-          [String(inscripcionId).trim()]
-        ),
-        pool.query(
-          `SELECT ba.*, b.clave_beca, b.nombre_beca, b.tipo_descuento, b.valor_descuento
-           FROM public.becas_alumno ba
-           LEFT JOIN public.becas_apoyos b ON b.beca_id = ba.beca_id
-           WHERE ba.inscripcion_id = $1::uuid
-           ORDER BY ba.created_at DESC`,
-          [String(inscripcionId).trim()]
-        ),
-        pool.query(
-          `SELECT *
-           FROM public.convenios_pago_alumno
-           WHERE inscripcion_id = $1::uuid
-           ORDER BY created_at DESC`,
-          [String(inscripcionId).trim()]
-        )
-      ]);
+        const [cargosRes, pagosRes, becasRes, conveniosRes] = await Promise.all([
+          client.query(
+            `SELECT c.*, cc.clave_concepto, cc.nombre_concepto
+             FROM public.cargos_alumno c
+             LEFT JOIN public.conceptos_cobro cc ON cc.concepto_id = c.concepto_id
+             WHERE c.inscripcion_id = $1::uuid
+             ORDER BY c.fecha_vencimiento ASC NULLS LAST, c.created_at ASC`,
+            [idLimpio]
+          ),
+          client.query(
+            `SELECT p.*, c.descripcion_cargo
+             FROM public.pagos_alumno p
+             LEFT JOIN public.cargos_alumno c ON c.cargo_id = p.cargo_id
+             WHERE p.inscripcion_id = $1::uuid
+             ORDER BY p.fecha_pago DESC, p.created_at DESC`,
+            [idLimpio]
+          ),
+          client.query(
+            `SELECT ba.*, b.clave_beca, b.nombre_beca, b.tipo_descuento, b.valor_descuento
+             FROM public.becas_alumno ba
+             LEFT JOIN public.becas_apoyos b ON b.beca_id = ba.beca_id
+             WHERE ba.inscripcion_id = $1::uuid
+             ORDER BY ba.created_at DESC`,
+            [idLimpio]
+          ),
+          client.query(
+            `SELECT *
+             FROM public.convenios_pago_alumno
+             WHERE inscripcion_id = $1::uuid
+             ORDER BY created_at DESC`,
+            [idLimpio]
+          )
+        ]);
 
-      const cargos = cargosRes.rows;
-      const pagos = pagosRes.rows.filter((p) => p.estatus === 'aplicado');
+        const cargos = cargosRes.rows;
+        const pagos = pagosRes.rows.filter((p) => p.estatus === 'aplicado');
 
-      const totalBruto = Number(cargos.reduce((acc, c) => acc + Number(c.monto_bruto || 0), 0).toFixed(2));
-      const totalDescuentos = Number(cargos.reduce((acc, c) => acc + Number(c.descuento_beca || 0), 0).toFixed(2));
-      const totalRecargos = Number(cargos.reduce((acc, c) => acc + Number(c.recargos || 0), 0).toFixed(2));
-      const totalNeto = Number(cargos.reduce((acc, c) => acc + Number(c.monto_neto || 0), 0).toFixed(2));
-      const totalPagado = Number(pagos.reduce((acc, p) => acc + Number(p.monto_pagado || 0), 0).toFixed(2));
-      const saldoPendiente = Number(
-        cargos
-          .filter((c) => c.estatus !== 'cancelado')
-          .reduce((acc, c) => acc + Number(c.saldo_pendiente || 0), 0)
-          .toFixed(2)
-      );
+        const totalBruto = Number(cargos.reduce((acc, c) => acc + Number(c.monto_bruto || 0), 0).toFixed(2));
+        const totalDescuentos = Number(cargos.reduce((acc, c) => acc + Number(c.descuento_beca || 0), 0).toFixed(2));
+        const totalRecargos = Number(cargos.reduce((acc, c) => acc + Number(c.recargos || 0), 0).toFixed(2));
+        const totalNeto = Number(cargos.reduce((acc, c) => acc + Number(c.monto_neto || 0), 0).toFixed(2));
+        const totalPagado = Number(pagos.reduce((acc, p) => acc + Number(p.monto_pagado || 0), 0).toFixed(2));
+        const saldoPendiente = Number(
+          cargos
+            .filter((c) => c.estatus !== 'cancelado')
+            .reduce((acc, c) => acc + Number(c.saldo_pendiente || 0), 0)
+            .toFixed(2)
+        );
 
-      return res.json({
-        ok: true,
-        data: {
+        return {
           inscripcion: insRes.rows[0],
           resumen: {
             total_bruto: totalBruto,
@@ -860,11 +960,20 @@ module.exports = function createFinanzasRouter(pool) {
           pagos: pagosRes.rows,
           becas: becasRes.rows,
           convenios: conveniosRes.rows
-        }
+        };
       });
+
+      if (!payload) {
+        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
+      }
+
+      return res.json({ ok: true, data: payload });
     } catch (err) {
       console.error('Error en GET /api/finanzas/estado-cuenta/:inscripcionId:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -876,6 +985,11 @@ module.exports = function createFinanzasRouter(pool) {
     const { inscripcion_id = '', metodo_pago = '', q = '' } = req.query || {};
     const condiciones = [];
     const valores = [];
+
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
 
     if (esUuid(inscripcion_id)) {
       valores.push(String(inscripcion_id).trim());
@@ -901,35 +1015,42 @@ module.exports = function createFinanzasRouter(pool) {
     }
 
     const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+    const txCtx = resolverTxContext(req);
 
     try {
-      const { rows } = await pool.query(
-        `SELECT
-           pg.*,
-           c.descripcion_cargo,
-           a.alumno_id,
-           a.matricula,
-           p.persona_id,
-           p.nombre,
-           p.apellido_paterno,
-           p.apellido_materno,
-           p.email_personal,
-           pe.nombre_plan
-         FROM public.pagos_alumno pg
-         LEFT JOIN public.cargos_alumno c ON c.cargo_id = pg.cargo_id
-         LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = pg.inscripcion_id
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         ${where}
-         ORDER BY pg.fecha_pago DESC, pg.created_at DESC`,
-        valores
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT
+             pg.*,
+             c.descripcion_cargo,
+             a.alumno_id,
+             a.matricula,
+             p.persona_id,
+             p.nombre,
+             p.apellido_paterno,
+             p.apellido_materno,
+             p.email_personal,
+             pe.nombre_plan
+           FROM public.pagos_alumno pg
+           LEFT JOIN public.cargos_alumno c ON c.cargo_id = pg.cargo_id
+           LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = pg.inscripcion_id
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           ${where}
+           ORDER BY pg.fecha_pago DESC, pg.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/pagos:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -953,106 +1074,77 @@ module.exports = function createFinanzasRouter(pool) {
     const observaciones = limpiarTexto(body.observaciones, 600);
     const codigoReferido = limpiarTexto(body.codigo_referido || body.utm_source, 100);
     const emitirEventoAlianza = normalizarBooleano(body.emitir_evento_alianza, true);
+    const txCtx = resolverTxContext(req);
 
-    const client = await pool.connect();
     let resultadoComision = null;
     let pagoCreado = null;
     let datosInscripcion = null;
 
     try {
-      await client.query('BEGIN');
-
-      const insRes = await client.query(
-        `SELECT ip.inscripcion_id, ip.alumno_id, ip.utm_source,
-                a.persona_id, p.email_personal, pe.clave_plan
-         FROM public.inscripciones_programa ip
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         WHERE ip.inscripcion_id = $1::uuid`,
-        [inscripcionId]
-      );
-
-      if (!insRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
-      datosInscripcion = insRes.rows[0];
-
-      let cargoObj = null;
-      if (cargoId) {
-        const cRes = await client.query(
-          `SELECT * FROM public.cargos_alumno WHERE cargo_id = $1::uuid AND inscripcion_id = $2::uuid FOR UPDATE`,
-          [cargoId, inscripcionId]
-        );
-        if (!cRes.rows.length) {
-          await client.query('ROLLBACK');
-          return res.status(404).json({ ok: false, error: 'Cargo no encontrado para esa inscripción' });
-        }
-        cargoObj = cRes.rows[0];
-      }
-
-      const folioRecibo = limpiarTexto(body.folio_recibo, 80) || generarFolioRecibo();
-
-      const pagoRes = await client.query(
-        `INSERT INTO public.pagos_alumno (
-           cargo_id, inscripcion_id, folio_recibo, monto_pagado, metodo_pago,
-           referencia_pago, fecha_pago, estatus, registrado_por, observaciones
-         )
-         VALUES (
-           $1::uuid, $2::uuid, $3, $4::numeric, $5,
-           $6, COALESCE($7::date, CURRENT_DATE), 'aplicado', $8, $9
-         )
-         RETURNING *`,
-        [
-          cargoId,
-          inscripcionId,
-          folioRecibo,
-          montoPagado,
-          metodoPago,
-          referenciaPago,
-          fechaPago,
-          registradoPor,
-          observaciones
-        ]
-      );
-
-      pagoCreado = pagoRes.rows[0];
-
-      if (cargoObj) {
-        const nuevoPagado = Number((Number(cargoObj.monto_pagado || 0) + montoPagado).toFixed(2));
-        const neto = Number(cargoObj.monto_neto || 0);
-        const nuevoSaldo = Number(Math.max(0, neto - nuevoPagado).toFixed(2));
-        const nuevoEstatus = nuevoSaldo <= 0 ? 'pagado' : 'parcial';
-
-        await client.query(
-          `UPDATE public.cargos_alumno
-           SET monto_pagado = $1::numeric,
-               saldo_pendiente = $2::numeric,
-               estatus = $3,
-               updated_at = NOW()
-           WHERE cargo_id = $4::uuid`,
-          [nuevoPagado, nuevoSaldo, nuevoEstatus, cargoObj.cargo_id]
-        );
-      } else {
-        let restante = montoPagado;
-        const pendientesRes = await client.query(
-          `SELECT *
-           FROM public.cargos_alumno
-           WHERE inscripcion_id = $1::uuid
-             AND saldo_pendiente > 0
-             AND estatus <> 'cancelado'
-           ORDER BY fecha_vencimiento ASC NULLS LAST, created_at ASC
-           FOR UPDATE`,
+      const txOut = await withTenantTransaction(pool, txCtx, async (client) => {
+        const insRes = await client.query(
+          `SELECT ip.inscripcion_id, ip.alumno_id, ip.utm_source,
+                  a.persona_id, p.email_personal, pe.clave_plan
+           FROM public.inscripciones_programa ip
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           WHERE ip.inscripcion_id = $1::uuid`,
           [inscripcionId]
         );
 
-        for (const c of pendientesRes.rows) {
-          if (restante <= 0) break;
-          const saldoActual = Number(c.saldo_pendiente || 0);
-          const aplicar = Math.min(restante, saldoActual);
-          const nuevoPagado = Number((Number(c.monto_pagado || 0) + aplicar).toFixed(2));
-          const nuevoSaldo = Number(Math.max(0, saldoActual - aplicar).toFixed(2));
+        if (!insRes.rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
+        const insData = insRes.rows[0];
+
+        let cargoObj = null;
+        if (cargoId) {
+          const cRes = await client.query(
+            `SELECT * FROM public.cargos_alumno WHERE cargo_id = $1::uuid AND inscripcion_id = $2::uuid FOR UPDATE`,
+            [cargoId, inscripcionId]
+          );
+          if (!cRes.rows.length) {
+            const err = new Error('Cargo no encontrado para esa inscripción');
+            err.statusCode = 404;
+            throw err;
+          }
+          cargoObj = cRes.rows[0];
+        }
+
+        const folioRecibo = limpiarTexto(body.folio_recibo, 80) || generarFolioRecibo();
+
+        const pagoRes = await client.query(
+          `INSERT INTO public.pagos_alumno (
+             cargo_id, inscripcion_id, folio_recibo, monto_pagado, metodo_pago,
+             referencia_pago, fecha_pago, estatus, registrado_por, observaciones
+           )
+           VALUES (
+             $1::uuid, $2::uuid, $3, $4::numeric, $5,
+             $6, COALESCE($7::date, CURRENT_DATE), 'aplicado', $8, $9
+           )
+           RETURNING *`,
+          [
+            cargoId,
+            inscripcionId,
+            folioRecibo,
+            montoPagado,
+            metodoPago,
+            referenciaPago,
+            fechaPago,
+            registradoPor,
+            observaciones
+          ]
+        );
+
+        const pagoRow = pagoRes.rows[0];
+
+        if (cargoObj) {
+          const nuevoPagado = Number((Number(cargoObj.monto_pagado || 0) + montoPagado).toFixed(2));
+          const neto = Number(cargoObj.monto_neto || 0);
+          const nuevoSaldo = Number(Math.max(0, neto - nuevoPagado).toFixed(2));
           const nuevoEstatus = nuevoSaldo <= 0 ? 'pagado' : 'parcial';
 
           await client.query(
@@ -1062,50 +1154,85 @@ module.exports = function createFinanzasRouter(pool) {
                  estatus = $3,
                  updated_at = NOW()
              WHERE cargo_id = $4::uuid`,
-            [nuevoPagado, nuevoSaldo, nuevoEstatus, c.cargo_id]
+            [nuevoPagado, nuevoSaldo, nuevoEstatus, cargoObj.cargo_id]
+          );
+        } else {
+          let restante = montoPagado;
+          const pendientesRes = await client.query(
+            `SELECT *
+             FROM public.cargos_alumno
+             WHERE inscripcion_id = $1::uuid
+               AND saldo_pendiente > 0
+               AND estatus <> 'cancelado'
+             ORDER BY fecha_vencimiento ASC NULLS LAST, created_at ASC
+             FOR UPDATE`,
+            [inscripcionId]
           );
 
-          restante = Number((restante - aplicar).toFixed(2));
-        }
-      }
+          for (const c of pendientesRes.rows) {
+            if (restante <= 0) break;
+            const saldoActual = Number(c.saldo_pendiente || 0);
+            const aplicar = Math.min(restante, saldoActual);
+            const nuevoPagado = Number((Number(c.monto_pagado || 0) + aplicar).toFixed(2));
+            const nuevoSaldo = Number(Math.max(0, saldoActual - aplicar).toFixed(2));
+            const nuevoEstatus = nuevoSaldo <= 0 ? 'pagado' : 'parcial';
 
-      resultadoComision = await devengarComisionPorPago(client, {
-        pagoId: pagoCreado.pago_id,
-        cargoId: cargoObj?.cargo_id || null,
-        inscripcionId,
-        alumnoId: datosInscripcion.alumno_id,
-        personaId: datosInscripcion.persona_id,
-        correoProspecto: datosInscripcion.email_personal,
-        codigoReferido: codigoReferido || datosInscripcion.utm_source || null,
-        montoBruto: cargoObj ? Number(cargoObj.monto_bruto || montoPagado) : montoPagado,
-        montoNeto: cargoObj ? Number(cargoObj.monto_neto || montoPagado) : montoPagado,
-        montoPagado,
-        moneda: (limpiarTexto(body.moneda, 10) || 'MXN').toUpperCase(),
-        tipoPago: limpiarTexto(body.tipo_pago, 40) || 'colegiatura',
-        notas: `Pago ${folioRecibo}`
+            await client.query(
+              `UPDATE public.cargos_alumno
+               SET monto_pagado = $1::numeric,
+                   saldo_pendiente = $2::numeric,
+                   estatus = $3,
+                   updated_at = NOW()
+               WHERE cargo_id = $4::uuid`,
+              [nuevoPagado, nuevoSaldo, nuevoEstatus, c.cargo_id]
+            );
+
+            restante = Number((restante - aplicar).toFixed(2));
+          }
+        }
+
+        const comisionRes = await devengarComisionPorPago(client, {
+          pagoId: pagoRow.pago_id,
+          cargoId: cargoObj?.cargo_id || null,
+          inscripcionId,
+          alumnoId: insData.alumno_id,
+          personaId: insData.persona_id,
+          correoProspecto: insData.email_personal,
+          codigoReferido: codigoReferido || insData.utm_source || null,
+          montoBruto: cargoObj ? Number(cargoObj.monto_bruto || montoPagado) : montoPagado,
+          montoNeto: cargoObj ? Number(cargoObj.monto_neto || montoPagado) : montoPagado,
+          montoPagado,
+          moneda: (limpiarTexto(body.moneda, 10) || 'MXN').toUpperCase(),
+          tipoPago: limpiarTexto(body.tipo_pago, 40) || 'colegiatura',
+          notas: `Pago ${folioRecibo}`
+        });
+
+        await registrarBitacora(client, {
+          accion: 'registrar_pago',
+          entidad: 'pagos_alumno',
+          registroId: pagoRow.pago_id,
+          usuarioActor: registradoPor,
+          detalle: {
+            inscripcion_id: inscripcionId,
+            cargo_id: cargoObj?.cargo_id || null,
+            monto_pagado: montoPagado,
+            folio_recibo: folioRecibo,
+            comision_id: comisionRes?.comision?.comision_id || null
+          }
+        });
+
+        return { pagoRow, insData, comisionRes };
       });
 
-      await registrarBitacora(client, {
-        accion: 'registrar_pago',
-        entidad: 'pagos_alumno',
-        registroId: pagoCreado.pago_id,
-        usuarioActor: registradoPor,
-        detalle: {
-          inscripcion_id: inscripcionId,
-          cargo_id: cargoObj?.cargo_id || null,
-          monto_pagado: montoPagado,
-          folio_recibo: folioRecibo,
-          comision_id: resultadoComision?.comision?.comision_id || null
-        }
-      });
-
-      await client.query('COMMIT');
+      pagoCreado = txOut.pagoRow;
+      datosInscripcion = txOut.insData;
+      resultadoComision = txOut.comisionRes;
     } catch (err) {
-      await client.query('ROLLBACK');
       console.error('Error en POST /api/finanzas/pagos:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
 
     let alianzaEventoEncolado = false;
@@ -1155,27 +1282,45 @@ module.exports = function createFinanzasRouter(pool) {
   // 6. CONVENIOS DE PAGO
   // ==========================================================================
 
-  router.get('/convenios', async (_req, res) => {
+  router.get('/convenios', async (req, res) => {
+    const txCtx = resolverTxContext(req);
+    const condiciones = [];
+    const valores = [];
+
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
+    const where = condiciones.length ? `WHERE ${condiciones.join(' AND ')}` : '';
+
     try {
-      const { rows } = await pool.query(
-        `SELECT cv.*,
-                a.matricula,
-                p.nombre,
-                p.apellido_paterno,
-                p.apellido_materno,
-                p.email_personal,
-                pe.nombre_plan
-         FROM public.convenios_pago_alumno cv
-         LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = cv.inscripcion_id
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         ORDER BY cv.created_at DESC`
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT cv.*,
+                  a.matricula,
+                  p.nombre,
+                  p.apellido_paterno,
+                  p.apellido_materno,
+                  p.email_personal,
+                  pe.nombre_plan
+           FROM public.convenios_pago_alumno cv
+           LEFT JOIN public.inscripciones_programa ip ON ip.inscripcion_id = cv.inscripcion_id
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           ${where}
+           ORDER BY cv.created_at DESC`,
+          valores
+        );
+        return result.rows;
+      });
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/convenios:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -1188,76 +1333,78 @@ module.exports = function createFinanzasRouter(pool) {
       return res.status(400).json({ ok: false, error: 'inscripcion_id válido es obligatorio' });
     }
 
-    const client = await pool.connect();
+    const txCtx = resolverTxContext(req);
+
     try {
-      await client.query('BEGIN');
-
-      const insRes = await client.query(
-        `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
-        [inscripcionId]
-      );
-      if (!insRes.rows.length) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ ok: false, error: 'Inscripción no encontrada' });
-      }
-
-      let montoTotal = body.monto_total_convenio !== undefined && String(body.monto_total_convenio).trim() !== ''
-        ? Math.max(0, normalizarNumero(body.monto_total_convenio, 0))
-        : 0;
-
-      if (montoTotal <= 0) {
-        const saldoRes = await client.query(
-          `SELECT COALESCE(SUM(saldo_pendiente), 0)::numeric(12,2) AS saldo
-           FROM public.cargos_alumno
-           WHERE inscripcion_id = $1::uuid AND estatus <> 'cancelado'`,
+      const convenioCreado = await withTenantTransaction(pool, txCtx, async (client) => {
+        const insRes = await client.query(
+          `SELECT inscripcion_id FROM public.inscripciones_programa WHERE inscripcion_id = $1::uuid`,
           [inscripcionId]
         );
-        montoTotal = Number(saldoRes.rows[0]?.saldo || 0);
-      }
+        if (!insRes.rows.length) {
+          const err = new Error('Inscripción no encontrada');
+          err.statusCode = 404;
+          throw err;
+        }
 
-      const folioConvenio = limpiarTexto(body.folio_convenio, 80) || generarFolioConvenio();
-      const fechaInicio = limpiarTexto(body.fecha_inicio, 30);
-      const autorizadoPor = limpiarTexto(body.autorizado_por || body.usuario_actor, 140) || 'direccion_finanzas';
-      const terminosAcuerdo = limpiarTexto(body.terminos_acuerdo, 1000);
+        let montoTotal = body.monto_total_convenio !== undefined && String(body.monto_total_convenio).trim() !== ''
+          ? Math.max(0, normalizarNumero(body.monto_total_convenio, 0))
+          : 0;
 
-      const { rows } = await client.query(
-        `INSERT INTO public.convenios_pago_alumno (
-           inscripcion_id, folio_convenio, numero_parcialidades, monto_total_convenio,
-           saldo_pendiente, fecha_inicio, estatus, autorizado_por, terminos_acuerdo
-         )
-         VALUES (
-           $1::uuid, $2, $3::int, $4::numeric,
-           $4::numeric, COALESCE($5::date, CURRENT_DATE), 'activo', $6, $7
-         )
-         RETURNING *`,
-        [
-          inscripcionId,
-          folioConvenio,
-          numeroParcialidades,
-          montoTotal,
-          fechaInicio,
-          autorizadoPor,
-          terminosAcuerdo
-        ]
-      );
+        if (montoTotal <= 0) {
+          const saldoRes = await client.query(
+            `SELECT COALESCE(SUM(saldo_pendiente), 0)::numeric(12,2) AS saldo
+             FROM public.cargos_alumno
+             WHERE inscripcion_id = $1::uuid AND estatus <> 'cancelado'`,
+            [inscripcionId]
+          );
+          montoTotal = Number(saldoRes.rows[0]?.saldo || 0);
+        }
 
-      await registrarBitacora(client, {
-        accion: 'crear_convenio_pago',
-        entidad: 'convenios_pago_alumno',
-        registroId: rows[0].convenio_id,
-        usuarioActor: autorizadoPor,
-        detalle: { inscripcion_id: inscripcionId, folio_convenio: folioConvenio, monto_total_convenio: montoTotal }
+        const folioConvenio = limpiarTexto(body.folio_convenio, 80) || generarFolioConvenio();
+        const fechaInicio = limpiarTexto(body.fecha_inicio, 30);
+        const autorizadoPor = limpiarTexto(body.autorizado_por || body.usuario_actor, 140) || 'direccion_finanzas';
+        const terminosAcuerdo = limpiarTexto(body.terminos_acuerdo, 1000);
+
+        const { rows } = await client.query(
+          `INSERT INTO public.convenios_pago_alumno (
+             inscripcion_id, folio_convenio, numero_parcialidades, monto_total_convenio,
+             saldo_pendiente, fecha_inicio, estatus, autorizado_por, terminos_acuerdo
+           )
+           VALUES (
+             $1::uuid, $2, $3::int, $4::numeric,
+             $4::numeric, COALESCE($5::date, CURRENT_DATE), 'activo', $6, $7
+           )
+           RETURNING *`,
+          [
+            inscripcionId,
+            folioConvenio,
+            numeroParcialidades,
+            montoTotal,
+            fechaInicio,
+            autorizadoPor,
+            terminosAcuerdo
+          ]
+        );
+
+        await registrarBitacora(client, {
+          accion: 'crear_convenio_pago',
+          entidad: 'convenios_pago_alumno',
+          registroId: rows[0].convenio_id,
+          usuarioActor: autorizadoPor,
+          detalle: { inscripcion_id: inscripcionId, folio_convenio: folioConvenio, monto_total_convenio: montoTotal }
+        });
+
+        return rows[0];
       });
 
-      await client.query('COMMIT');
-
-      return res.status(201).json({ ok: true, data: rows[0] });
+      return res.status(201).json({ ok: true, data: convenioCreado });
     } catch (err) {
-      await client.query('ROLLBACK');
       console.error('Error en POST /api/finanzas/convenios:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
-    } finally {
-      client.release();
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
@@ -1265,42 +1412,60 @@ module.exports = function createFinanzasRouter(pool) {
   // 7. MOROSIDAD Y ADEUDOS
   // ==========================================================================
 
-  router.get('/morosidad', async (_req, res) => {
+  router.get('/morosidad', async (req, res) => {
+    const txCtx = resolverTxContext(req);
+    const condiciones = [
+      `c.saldo_pendiente > 0`,
+      `c.estatus <> 'cancelado'`
+    ];
+    const valores = [];
+
+    if (esTenantRestringido(req)) {
+      valores.push(req.tenant.franquicia_id);
+      condiciones.push(`p.franquicia_id = $${valores.length}::uuid`);
+    }
+
     try {
-      const { rows } = await pool.query(
-        `SELECT
-           ip.inscripcion_id,
-           ip.estatus AS estatus_inscripcion,
-           a.alumno_id,
-           a.matricula,
-           p.persona_id,
-           p.nombre,
-           p.apellido_paterno,
-           p.apellido_materno,
-           p.email_personal,
-           p.telefono_movil,
-           pe.nombre_plan,
-           COUNT(c.cargo_id)::int AS cargos_pendientes,
-           COALESCE(SUM(c.saldo_pendiente), 0)::numeric(12,2) AS saldo_adeudado,
-           MIN(c.fecha_vencimiento) AS vencimiento_mas_antiguo,
-           MAX(GREATEST(0, (CURRENT_DATE - c.fecha_vencimiento::date)))::int AS dias_atraso_maximo
-         FROM public.cargos_alumno c
-         JOIN public.inscripciones_programa ip ON ip.inscripcion_id = c.inscripcion_id
-         LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
-         LEFT JOIN public.personas p ON p.persona_id = a.persona_id
-         LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
-         WHERE c.saldo_pendiente > 0
-           AND c.estatus <> 'cancelado'
-         GROUP BY ip.inscripcion_id, ip.estatus, a.alumno_id, a.matricula,
-                  p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno,
-                  p.email_personal, p.telefono_movil, pe.nombre_plan
-         ORDER BY saldo_adeudado DESC, dias_atraso_maximo DESC`
-      );
+      const rows = await withTenantTransaction(pool, txCtx, async (client) => {
+        const result = await client.query(
+          `SELECT
+             ip.inscripcion_id,
+             ip.estatus AS estatus_inscripcion,
+             a.alumno_id,
+             a.matricula,
+             p.persona_id,
+             p.nombre,
+             p.apellido_paterno,
+             p.apellido_materno,
+             p.email_personal,
+             p.telefono_movil,
+             pe.nombre_plan,
+             COUNT(c.cargo_id)::int AS cargos_pendientes,
+             COALESCE(SUM(c.saldo_pendiente), 0)::numeric(12,2) AS saldo_adeudado,
+             MIN(c.fecha_vencimiento) AS vencimiento_mas_antiguo,
+             MAX(GREATEST(0, (CURRENT_DATE - c.fecha_vencimiento::date)))::int AS dias_atraso_maximo
+           FROM public.cargos_alumno c
+           JOIN public.inscripciones_programa ip ON ip.inscripcion_id = c.inscripcion_id
+           LEFT JOIN public.alumnos a ON a.alumno_id = ip.alumno_id
+           LEFT JOIN public.personas p ON p.persona_id = a.persona_id
+           LEFT JOIN public.planes_estudio pe ON pe.plan_id = ip.plan_id
+           WHERE ${condiciones.join(' AND ')}
+           GROUP BY ip.inscripcion_id, ip.estatus, a.alumno_id, a.matricula,
+                    p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno,
+                    p.email_personal, p.telefono_movil, pe.nombre_plan
+           ORDER BY saldo_adeudado DESC, dias_atraso_maximo DESC`,
+          valores
+        );
+        return result.rows;
+      });
 
       return res.json({ ok: true, data: rows });
     } catch (err) {
       console.error('Error en GET /api/finanzas/morosidad:', err);
-      return res.status(500).json({ ok: false, error: err.message, code: err.code || null });
+      if (err.code === '42501') {
+        return res.status(403).json({ ok: false, error: 'Operación bloqueada por política RLS multi-tenant' });
+      }
+      return res.status(err.statusCode || 500).json({ ok: false, error: err.message, code: err.code || null });
     }
   });
 
