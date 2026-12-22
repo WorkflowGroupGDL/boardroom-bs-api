@@ -854,6 +854,26 @@ app.post('/api/change-password', verifySession, async (req, res) => {
   }
 });
 
+function parseAdminModules(rawAcciones, { esAlcanceGlobal = false, isStaff = false, userRole = '' } = {}) {
+  let parsed = rawAcciones;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { parsed = null; }
+  }
+  if (parsed?.modules && typeof parsed.modules === 'object') {
+    return parsed.modules;
+  }
+  const isSuper = Boolean(esAlcanceGlobal && isStaff) || String(userRole).toLowerCase() === 'superadmin';
+  if (!isSuper) return null;
+  return {
+    admin_usuarios:    { can_access: true, mode: 'admin' },
+    admin_catalogos:   { can_access: true, mode: 'admin' },
+    admin_cursos:      { can_access: true, mode: 'admin' },
+    admin_franquicias: { can_access: true, mode: 'admin' },
+    noticias:          { can_access: true, mode: 'admin' },
+  };
+}
+
+
 // --- API INICIO DE SESIÓN (HUBSPOT + PUENTE usuarios_administrativos) ---
 app.post('/api/login', async (req, res) => {
   const { email, password } = req.body || {};
