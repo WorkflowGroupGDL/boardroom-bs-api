@@ -1,0 +1,26 @@
+@baseUrl = http://localhost:3000/api/alumno/sesion
+@testEmail = james@vivehoy.com.mx
+@testPersonaId = e1634bba-9876-4c30-9fc7-01fe2e19f3c6
+
+### 1. Login real (copia el token de la respuesta)
+# @name login
+POST {{baseUrl}}/api/login
+Content-Type: application/json
+
+{
+  "email": "james@vivehoy.com.mx",
+  "password": "James.02101966"
+}
+
+### 2. Sesión alumno con JWT (usa el token del login)
+@token = {{login.response.body.token}}
+GET {{baseUrl}}/api/alumno/sesion
+Authorization: Bearer {eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJjb250YWN0SWQiOiIyNTA3NDM5OTA4MzEiLCJpZCI6IjI1MDc0Mzk5MDgzMSIsImVtYWlsIjoiamFtZXNAdml2ZWhveS5jb20ubXgiLCJ1c2VyX3JvbGUiOiJzdXBlcmFkbWluIiwiaXNfc3RhZmYiOnRydWUsInVzdWFyaW9faWQiOiI4Nzk3NTNmMS1kZjc2LTQ1MmItOGRhYS05YTBjMWM4NWIxNGMiLCJwZXJzb25hX2lkIjoiZTE2MzRiYmEtOTg3Ni00YzMwLTlmYzctMDFmZTJlMTlmM2M2Iiwicm9sX2lkIjoxLCJmcmFucXVpY2lhX2lkIjpudWxsLCJlc19hbGNhbmNlX2dsb2JhbCI6dHJ1ZSwicHVycG9zZSI6InNlc3Npb24iLCJpYXQiOjE3OTg0Njg1MzIsImV4cCI6MTc5ODU1NDkzMn0.sAt7v3NUc_5sDuTMhyUgi7CsAT9Z_Jp9jQzMOeOYpe4}
+
+### 3. Sesión alumno con bypass local por correo
+GET {{baseUrl}}/api/alumno/sesion
+x-test-email: {{testEmail}}
+
+### 4. Sesión alumno con bypass local por persona_id
+GET {{baseUrl}}/api/alumno/sesion
+x-test-persona-id: {{testPersonaId}}

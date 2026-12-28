@@ -1619,6 +1619,9 @@ app.use('/api', publicAdmissionLimiter, registroAlumnoRoutes);
 const alianzaCodigosRoutes = require('./src/routes/alianzaCodigos.routes')(pool);
 app.use('/api/alianza-codigos', apiKeyAuth, enforceTenantIsolation, alianzaCodigosRoutes);
 
+const alumnoRoutes = require('./src/routes/alumno.routes')(pool);
+app.use('/api/alumno', alumnoRoutes);
+
 const catalogosRouter = require('./src/catalogos/routes');
 app.set('pool', pool);
 
