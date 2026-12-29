@@ -1535,7 +1535,11 @@ if (typeof createAtribucionRouter === 'function') {
 // =======================================================
 const apiKeyAuth = require('./src/middleware/apiKey');
 
-const menusRoutes = require('./src/routes/menus.routes');
+const menusRoutesModule = require('./src/routes/menus.routes');
+const menusRoutes =
+  typeof menusRoutesModule.createMenusRouter === 'function'
+    ? menusRoutesModule.createMenusRouter(pool, { parseAdminModules })
+    : menusRoutesModule;
 app.use('/api/menus', menusRoutes);
 
 const noticiasRoutes = require('./src/routes/noticias.routes')(pool);
