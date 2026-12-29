@@ -105,32 +105,35 @@ async function obtenerMenuDesdeBD(dbPool, rolClave) {
     const { rows } = await dbPool.query(
       `SELECT
          m.menu_key,
-         COALESCE(rm.tipo_override, m.tipo, 'link') AS tipo,
-         COALESCE(rm.titulo_override, m.titulo, m.etiqueta) AS titulo,
-         COALESCE(rm.etiqueta_override, m.etiqueta, m.titulo) AS etiqueta,
-         COALESCE(rm.destino_override, m.destino, m.url) AS destino,
-         COALESCE(rm.url_override, m.url, m.destino) AS url,
-         COALESCE(rm.icono_override, m.icono) AS icono,
-         COALESCE(rm.orden_override, m.orden, 999) AS orden,
+         COALESCE(m.tipo, 'link') AS tipo,
+         COALESCE(m.etiqueta, m.menu_key) AS etiqueta,
+         COALESCE(m.etiqueta, m.menu_key) AS titulo,
+         COALESCE(NULLIF(TRIM(rm.ruta), ''), m.destino) AS destino,
+         COALESCE(NULLIF(TRIM(rm.ruta), ''), m.destino) AS url,
+         m.icono,
+         COALESCE(rm.orden, m.orden, 999) AS orden,
          COALESCE(m.es_externo, FALSE) AS es_externo,
          COALESCE(m.contexto_key, 'portal') AS contexto_key
        FROM public.catalogo_rol_menus rm
        INNER JOIN public.catalogo_menus m
-         ON m.id = rm.menu_id
-       WHERE LOWER(REPLACE(TRIM(rm.rol_clave), '-', '_')) = $1
-         AND COALESCE(rm.activo, TRUE) = TRUE
+         ON LOWER(TRIM(m.menu_key)) = LOWER(TRIM(rm.menu_key))
+       WHERE LOWER(REPLACE(TRIM(rm.rol_codigo), '-', '_')) = $1
+         AND COALESCE(rm.visible, TRUE) = TRUE
          AND COALESCE(m.activo, TRUE) = TRUE
-       ORDER BY orden ASC, m.id ASC`,
+       ORDER BY COALESCE(rm.orden, m.orden, 999) ASC, rm.id ASC`,
       [rolClave]
     );
 
     if (!rows || rows.length === 0) return null;
     return rows.map(normalizarMenuItem);
   } catch (err) {
-    if (err?.code === '42P01') {
-      return null;
-    }
-    throw err;
+    console.error('[menus.routes] Falló consulta BD para menú:', {
+      rolClave,
+      code: err?.code,
+      message: err?.message,
+      detail: err?.detail,
+    });
+    return null;
   }
 }
 
