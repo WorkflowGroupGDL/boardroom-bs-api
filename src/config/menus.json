@@ -70,6 +70,16 @@
       { "titulo": "Material y Casos de Clase", "url": "docente-materiales", "icono": "fa-book-reader" },
       { "titulo": "Lista de Asistencia", "url": "docente-asistencia", "icono": "fa-clipboard-list" },
       { "titulo": "Captura de Calificaciones", "url": "docente-calificaciones", "icono": "fa-edit" }
+    ],
+    "Admin_Franquicia": [
+      { "titulo": "Mis Clases Asignadas", "url": "director-clases", "icono": "fa-chalkboard-teacher" },
+      { "titulo": "Guía del Director", "url": "director-guias", "icono": "fa-book-open" },
+      { "titulo": "Evaluación de Participantes", "url": "director-evaluaciones", "icono": "fa-check-square" },
+      { "titulo": "Indicadores del Programa", "url": "director-kpis", "icono": "fa-chart-line" },
+      { "titulo": "Gestor de Clases (JSON)", "url": "director-clases", "icono": "fa-file-code" },
+      { "titulo": "Biblioteca de Casos", "url": "director-casos", "icono": "fa-archive" },
+      { "titulo": "Guías y Documentos", "url": "director-guias", "icono": "fa-file-alt" },
+      { "titulo": "Alertas Alumnos", "url": "director-alertas", "icono": "fa-book-reader" }
     ]
   }
   
