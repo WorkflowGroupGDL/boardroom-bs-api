@@ -18,6 +18,7 @@ const {
   assertValidUuid,
 } = require('./src/middleware/tenantContext');
 
+
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
 const app = express();
@@ -65,7 +66,7 @@ const allowedOrigins = new Set([
   'https://boardroom-business.school',
   'https://www.boardroom-business.school',
   'http://localhost:3000',
-  'http://localhost:5500',
+  'http://localhost:4434',
   'http://127.0.0.1:5500',
 ]);
 
@@ -882,6 +883,7 @@ function parseAdminModules(rawAcciones, { esAlcanceGlobal = false, isStaff = fal
 // ==========================================
 // ENDPOINT: SESIONES
 // ==========================================
+const { buildRbacPayload } = require('./src/services/rbacSession.service');
 
 // --- API INICIO DE SESIÓN (HUBSPOT + PUENTE usuarios_administrativos) ---
 app.post('/api/login', async (req, res) => {
@@ -1033,24 +1035,43 @@ app.post('/api/login', async (req, res) => {
       { expiresIn: '24h' }
     );
 
-    const modules = isStaff
+    const rbac = await buildRbacPayload(pool, {
+      rolCodigo: userRole,
+      usuarioId: adminRow?.usuario_id || null,
+      isStaff,
+      esAlcanceGlobal,
+    });
+
+    const fallbackModules = isStaff
       ? parseAdminModules(adminRow?.acciones, {
           esAlcanceGlobal,
           isStaff,
           userRole,
         })
-      : null;
+      : {};
+
+    const modules = isStaff
+      ? (Object.keys(rbac.modules || {}).length ? rbac.modules : (fallbackModules || {}))
+      : {};
+    const menus = Array.isArray(rbac.menus) ? rbac.menus : [];
 
     return res.status(200).json({
       success: true,
       message: 'Inicio de sesión exitoso.',
       token,
+      menus,
+      modules,
       user: {
         id: contactId,
         email: cleanEmail,
         firstname: contact.properties?.firstname || '',
         lastname: contact.properties?.lastname || '',
-        user_role: userRole,
+        user_role: rbac.rol_codigo || userRole,
+        rol_nombre: rbac.rol_nombre || adminRow?.rol_nombre || userRole,
+        es_alumno_base: rbac.es_alumno_base,
+        menu_context: rbac.menu_context,
+        menu_scope: rbac.menu_scope,
+        es_admin_panel: rbac.es_admin_panel,
         is_staff: isStaff,
         usuario_id: adminRow?.usuario_id || null,
         persona_id: adminRow?.persona_id || null,
@@ -1060,6 +1081,7 @@ app.post('/api/login', async (req, res) => {
         nombre_mostrar: adminRow?.nombre_mostrar || '',
         departamento: adminRow?.departamento || '',
         modules,
+        menus,
       },
     });
   } catch (error) {
@@ -1073,6 +1095,7 @@ app.post('/api/login', async (req, res) => {
     });
   }
 });
+
 
 // --- API PERFIL (AUTENTICADO) ---
 app.get('/api/profile', verifySession, async (req, res) => {
@@ -1106,6 +1129,8 @@ app.get('/api/profile', verifySession, async (req, res) => {
       franquicia_id: req.user.franquicia_id || null,
       es_alcance_global: Boolean(req.user.es_alcance_global),
       user_role: req.user.user_role || props.user_role || '',
+      acciones: null,
+      rol_nombre: null,
       modules: req.user.modules || null,
     };
 
@@ -1145,6 +1170,8 @@ app.get('/api/profile', verifySession, async (req, res) => {
         franquicia_id: esGlobal ? null : (row.franquicia_id || null),
         es_alcance_global: esGlobal,
         user_role: rolCod,
+        acciones: row.acciones,
+        rol_nombre: row.rol_nombre || null,
         modules: parseAdminModules(row.acciones, {
           esAlcanceGlobal: esGlobal,
           isStaff: true,
@@ -1153,10 +1180,33 @@ app.get('/api/profile', verifySession, async (req, res) => {
       };
     }
 
+    const rbac = await buildRbacPayload(pool, {
+      rolCodigo: adminState.user_role,
+      usuarioId: adminState.usuario_id || null,
+      isStaff: adminState.is_staff,
+      esAlcanceGlobal: adminState.es_alcance_global,
+    });
+
+    const fallbackModules = adminState.is_staff
+      ? (adminState.modules ||
+          parseAdminModules(adminState.acciones, {
+            esAlcanceGlobal: adminState.es_alcance_global,
+            isStaff: adminState.is_staff,
+            userRole: adminState.user_role,
+          }) ||
+          {})
+      : {};
+
+    const modulesFinal = adminState.is_staff
+      ? (Object.keys(rbac.modules || {}).length ? rbac.modules : fallbackModules)
+      : {};
+    const menusFinal = Array.isArray(rbac.menus) ? rbac.menus : [];
     const franquiciaFinal = adminState.es_alcance_global ? null : adminState.franquicia_id;
 
     return res.status(200).json({
       success: true,
+      menus: menusFinal,
+      modules: modulesFinal,
       user: {
         id: String(contactData.id),
         email: props.email || req.user.email || '',
@@ -1168,14 +1218,20 @@ app.get('/api/profile', verifySession, async (req, res) => {
         empresa: props.empresa || props.company || '',
         field_of_study: props.field_of_study || '',
         military_status: props.military_status || '',
-        user_role: adminState.user_role,
+        user_role: rbac.rol_codigo || adminState.user_role,
+        rol_nombre: rbac.rol_nombre || adminState.rol_nombre || adminState.user_role,
+        es_alumno_base: rbac.es_alumno_base,
+        menu_context: rbac.menu_context,
+        menu_scope: rbac.menu_scope,
+        es_admin_panel: rbac.es_admin_panel,
         is_staff: adminState.is_staff,
         usuario_id: adminState.usuario_id,
         persona_id: adminState.persona_id,
         rol_id: adminState.rol_id,
         franquicia_id: franquiciaFinal,
         es_alcance_global: adminState.es_alcance_global,
-        modules: adminState.is_staff ? adminState.modules : null,
+        modules: modulesFinal,
+        menus: menusFinal,
       },
     });
   } catch (error) {
@@ -1189,6 +1245,7 @@ app.get('/api/profile', verifySession, async (req, res) => {
     });
   }
 });
+
 
 // --- EMPRESAS (AISLADO POR SESIÓN ADMIN / FRANQUICIA) ---
 app.post('/api/companies', verifySession, requireAdminTenantScope, async (req, res) => {
