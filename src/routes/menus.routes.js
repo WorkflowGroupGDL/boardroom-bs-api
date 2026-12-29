@@ -76,6 +76,84 @@ function defaultParseAdminModules(
   };
 }
 
+function normalizarMenuItem(item = {}) {
+  const tipoRaw = String(item.tipo || 'link').trim().toLowerCase();
+  const tipo = ['section', 'anchor', 'link', 'divider'].includes(tipoRaw) ? tipoRaw : 'link';
+  const titulo = String(item.titulo || item.etiqueta || item.label || '').trim();
+  const etiqueta = String(item.etiqueta || item.titulo || item.label || '').trim();
+  const destinoRaw = item.destino ?? item.url ?? item.href ?? null;
+  const destino = tipo === 'section' || tipo === 'divider' ? null : (destinoRaw || null);
+
+  return {
+    menu_key: item.menu_key || '',
+    tipo,
+    titulo,
+    etiqueta,
+    url: destino,
+    destino,
+    icono: tipo === 'section' || tipo === 'divider' ? null : (item.icono || item.icon || null),
+    orden: Number.isFinite(Number(item.orden)) ? Number(item.orden) : 999,
+    es_externo: Boolean(item.es_externo || item.external),
+    contexto_key: item.contexto_key || 'portal',
+  };
+}
+
+async function obtenerMenuDesdeBD(dbPool, rolClave) {
+  if (!dbPool || !rolClave) return null;
+
+  try {
+    const { rows } = await dbPool.query(
+      `SELECT
+         m.menu_key,
+         COALESCE(rm.tipo_override, m.tipo, 'link') AS tipo,
+         COALESCE(rm.titulo_override, m.titulo, m.etiqueta) AS titulo,
+         COALESCE(rm.etiqueta_override, m.etiqueta, m.titulo) AS etiqueta,
+         COALESCE(rm.destino_override, m.destino, m.url) AS destino,
+         COALESCE(rm.url_override, m.url, m.destino) AS url,
+         COALESCE(rm.icono_override, m.icono) AS icono,
+         COALESCE(rm.orden_override, m.orden, 999) AS orden,
+         COALESCE(m.es_externo, FALSE) AS es_externo,
+         COALESCE(m.contexto_key, 'portal') AS contexto_key
+       FROM public.catalogo_rol_menus rm
+       INNER JOIN public.catalogo_menus m
+         ON m.id = rm.menu_id
+       WHERE LOWER(REPLACE(TRIM(rm.rol_clave), '-', '_')) = $1
+         AND COALESCE(rm.activo, TRUE) = TRUE
+         AND COALESCE(m.activo, TRUE) = TRUE
+       ORDER BY orden ASC, m.id ASC`,
+      [rolClave]
+    );
+
+    if (!rows || rows.length === 0) return null;
+    return rows.map(normalizarMenuItem);
+  } catch (err) {
+    if (err?.code === '42P01') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function obtenerMenuDesdeArchivo(rolCandidatoNorm) {
+  const rawData = await fs.readFile(MENUS_FILE, 'utf8');
+  const catalogoMenus = JSON.parse(rawData);
+
+  const claveRol =
+    Object.keys(catalogoMenus).find(
+      (key) => normalizarClaveRol(key) === rolCandidatoNorm
+    ) ||
+    ROLES_CATALOGO.find((key) => normalizarClaveRol(key) === rolCandidatoNorm);
+
+  if (!claveRol || !Array.isArray(catalogoMenus[claveRol])) {
+    return null;
+  }
+
+  return {
+    claveRol,
+    menus: catalogoMenus[claveRol].map(normalizarMenuItem),
+  };
+}
+
 const verificarToken = (req, res, next) => {
   const authHeader = req.headers.authorization;
 
@@ -182,21 +260,25 @@ function createMenusRouter(pool, options = {}) {
             : (tokenUser.modules || null))
         : null;
 
-      const rawData = await fs.readFile(MENUS_FILE, 'utf8');
-      const catalogoMenus = JSON.parse(rawData);
+      const menusBD = await obtenerMenuDesdeBD(dbPool, rolCandidatoNorm);
+      let menus = menusBD;
+      let claveRol =
+        ROLES_CATALOGO.find((key) => normalizarClaveRol(key) === rolCandidatoNorm) ||
+        String(rolCandidato).trim();
 
-      const claveRol =
-        Object.keys(catalogoMenus).find(
-          (key) => normalizarClaveRol(key) === rolCandidatoNorm
-        ) ||
-        ROLES_CATALOGO.find((key) => normalizarClaveRol(key) === rolCandidatoNorm);
-
-      if (!claveRol || !catalogoMenus[claveRol]) {
-        return res.status(404).json({
-          success: false,
-          message: `No hay menú configurado para el rol: ${rolCandidato}`,
-        });
+      if (!menus) {
+        const fallbackArchivo = await obtenerMenuDesdeArchivo(rolCandidatoNorm);
+        if (!fallbackArchivo) {
+          return res.status(404).json({
+            success: false,
+            message: `No hay menú configurado para el rol: ${rolCandidato}`,
+          });
+        }
+        claveRol = fallbackArchivo.claveRol;
+        menus = fallbackArchivo.menus;
       }
+
+      const items = menus.filter((m) => m.tipo !== 'section' && m.tipo !== 'divider');
 
       const userPayload = {
         id: contactId || null,
@@ -212,12 +294,14 @@ function createMenusRouter(pool, options = {}) {
         nombre_mostrar: isStaff ? (adminRow?.nombre_mostrar || '') : '',
         departamento: isStaff ? (adminRow?.departamento || '') : '',
         modules,
+        menus,
       };
 
       return res.status(200).json({
         success: true,
         rol: claveRol,
-        items: catalogoMenus[claveRol],
+        menus,
+        items,
         modules,
         user: userPayload,
       });
