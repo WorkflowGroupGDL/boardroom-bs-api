@@ -6,6 +6,48 @@ const jwt = require('jsonwebtoken');
 const JWT_SECRET = process.env.JWT_SECRET || 'boardroom_secret_key_2026';
 const MENUS_FILE = path.join(__dirname, '../config/menus.json');
 
+const ROLES_CATALOGO = [
+  'Admision',
+  'Cliente',
+  'Alumno',
+  'Alumni',
+  'Admin',
+  'Editor',
+  'Director',
+  'SuperAdmin',
+  'Docente',
+  'Admin_Franquicia',
+];
+
+const ROLES_STAFF = new Set([
+  'admin',
+  'editor',
+  'superadmin',
+  'super_admin',
+  'administrador',
+  'admin_franquicia',
+]);
+
+const ROLES_NO_STAFF = new Set([
+  'admision',
+  'cliente',
+  'alumno',
+  'alumni',
+  'director',
+  'docente',
+]);
+
+function normalizarClaveRol(rol = '') {
+  const limpio = String(rol || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const alias = {
+    super_admin: 'superadmin',
+    administrador: 'admin',
+    adminfranquicia: 'admin_franquicia',
+    admisión: 'admision',
+  };
+  return alias[limpio] || limpio;
+}
+
 function defaultParseAdminModules(
   rawAcciones,
   { esAlcanceGlobal = false, isStaff = false, userRole = '' } = {}
@@ -21,9 +63,8 @@ function defaultParseAdminModules(
   if (parsed?.modules && typeof parsed.modules === 'object') {
     return parsed.modules;
   }
-  const isSuper =
-    Boolean(esAlcanceGlobal && isStaff) ||
-    String(userRole).toLowerCase() === 'superadmin';
+  const rolNorm = normalizarClaveRol(userRole);
+  const isSuper = Boolean(esAlcanceGlobal && isStaff) || rolNorm === 'superadmin';
   if (!isSuper) return null;
   return {
     admin_usuarios: { can_access: true, mode: 'admin' },
@@ -31,6 +72,7 @@ function defaultParseAdminModules(
     admin_cursos: { can_access: true, mode: 'admin' },
     admin_franquicias: { can_access: true, mode: 'admin' },
     noticias: { can_access: true, mode: 'admin' },
+    newsletters: { can_access: true, mode: 'admin' },
   };
 }
 
@@ -70,10 +112,13 @@ function createMenusRouter(pool, options = {}) {
       const contactId = String(tokenUser.contactId || tokenUser.id || '').trim();
       const cleanEmail = String(tokenUser.email || '').trim().toLowerCase();
 
+      const rolTokenNorm = normalizarClaveRol(tokenUser.user_role || tokenUser.rol || '');
+      const forzarNoStaff = ROLES_NO_STAFF.has(rolTokenNorm);
+
       let adminRow = null;
       const dbPool = pool || req.app?.get('pool') || null;
 
-      if (dbPool && (contactId || cleanEmail || tokenUser.usuario_id)) {
+      if (!forzarNoStaff && dbPool && (contactId || cleanEmail || tokenUser.usuario_id)) {
         const { rows } = await dbPool.query(
           `SELECT
              ua.usuario_id,
@@ -107,28 +152,32 @@ function createMenusRouter(pool, options = {}) {
         adminRow = rows[0] || null;
       }
 
-      const isStaff = Boolean(adminRow || tokenUser.is_staff);
-      const esAlcanceGlobal = Boolean(
-        adminRow?.es_alcance_global ?? tokenUser.es_alcance_global
-      );
-      const franquiciaId = esAlcanceGlobal
-        ? null
-        : (adminRow?.franquicia_id ?? tokenUser.franquicia_id ?? null);
-      const rolId = adminRow?.rol_id ?? tokenUser.rol_id ?? null;
-
-      const rolUsuario =
+      const rolCandidato =
         adminRow?.rol_codigo ||
         adminRow?.rol_nombre ||
         tokenUser.user_role ||
         tokenUser.rol ||
         'Cliente';
+      const rolCandidatoNorm = normalizarClaveRol(rolCandidato);
+
+      const isStaff =
+        !ROLES_NO_STAFF.has(rolCandidatoNorm) &&
+        Boolean(adminRow || (tokenUser.is_staff && ROLES_STAFF.has(rolCandidatoNorm)));
+
+      const esAlcanceGlobal = isStaff
+        ? Boolean(adminRow?.es_alcance_global ?? tokenUser.es_alcance_global)
+        : false;
+      const franquiciaId = !isStaff || esAlcanceGlobal
+        ? null
+        : (adminRow?.franquicia_id ?? tokenUser.franquicia_id ?? null);
+      const rolId = isStaff ? (adminRow?.rol_id ?? tokenUser.rol_id ?? null) : null;
 
       const modules = isStaff
         ? (adminRow
             ? parseModulesFn(adminRow.acciones, {
                 esAlcanceGlobal,
                 isStaff: true,
-                userRole: rolUsuario,
+                userRole: rolCandidato,
               })
             : (tokenUser.modules || null))
         : null;
@@ -136,30 +185,32 @@ function createMenusRouter(pool, options = {}) {
       const rawData = await fs.readFile(MENUS_FILE, 'utf8');
       const catalogoMenus = JSON.parse(rawData);
 
-      const claveRol = Object.keys(catalogoMenus).find(
-        (key) => key.toLowerCase() === String(rolUsuario).trim().toLowerCase()
-      );
+      const claveRol =
+        Object.keys(catalogoMenus).find(
+          (key) => normalizarClaveRol(key) === rolCandidatoNorm
+        ) ||
+        ROLES_CATALOGO.find((key) => normalizarClaveRol(key) === rolCandidatoNorm);
 
-      if (!claveRol) {
+      if (!claveRol || !catalogoMenus[claveRol]) {
         return res.status(404).json({
           success: false,
-          message: `No hay menú configurado para el rol: ${rolUsuario}`,
+          message: `No hay menú configurado para el rol: ${rolCandidato}`,
         });
       }
 
       const userPayload = {
         id: contactId || null,
         email: cleanEmail,
-        usuario_id: adminRow?.usuario_id || tokenUser.usuario_id || null,
+        usuario_id: isStaff ? (adminRow?.usuario_id || tokenUser.usuario_id || null) : null,
         persona_id: adminRow?.persona_id || tokenUser.persona_id || null,
         rol: claveRol,
-        user_role: rolUsuario,
+        user_role: claveRol,
         rol_id: rolId,
         franquicia_id: franquiciaId,
         es_alcance_global: esAlcanceGlobal,
         is_staff: isStaff,
-        nombre_mostrar: adminRow?.nombre_mostrar || '',
-        departamento: adminRow?.departamento || '',
+        nombre_mostrar: isStaff ? (adminRow?.nombre_mostrar || '') : '',
+        departamento: isStaff ? (adminRow?.departamento || '') : '',
         modules,
       };
 
@@ -184,5 +235,6 @@ function createMenusRouter(pool, options = {}) {
 
 const defaultRouter = createMenusRouter(null);
 defaultRouter.createMenusRouter = createMenusRouter;
+defaultRouter.ROLES_CATALOGO = ROLES_CATALOGO;
 
 module.exports = defaultRouter;
