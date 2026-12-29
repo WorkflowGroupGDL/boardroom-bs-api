@@ -521,6 +521,8 @@ async function registrarContactoWeb(req, res) {
 app.post('/api/register', publicAdmissionLimiter, registrarContactoWeb);
 app.post('/api/reginhouse', publicAdmissionLimiter, registrarContactoWeb);
 
+
+
 // ==========================================
 // ENDPOINT: GET /api/catalogos-registro
 // ==========================================
@@ -569,6 +571,10 @@ app.get('/api/catalogos-registro', async (req, res) => {
     });
   }
 });
+
+// ==========================================
+// ENDPOINT: CONTRASEÑAS
+// ==========================================
 
 // --- API RECUPERACIÓN DE CONTRASEÑA - PASO 1 ---
 app.post('/api/forgot-password', async (req, res) => {
@@ -872,6 +878,10 @@ function parseAdminModules(rawAcciones, { esAlcanceGlobal = false, isStaff = fal
     noticias:          { can_access: true, mode: 'admin' },
   };
 }
+
+// ==========================================
+// ENDPOINT: SESIONES
+// ==========================================
 
 // --- API INICIO DE SESIÓN (HUBSPOT + PUENTE usuarios_administrativos) ---
 app.post('/api/login', async (req, res) => {
@@ -1212,6 +1222,10 @@ app.post('/api/companies', verifySession, requireAdminTenantScope, async (req, r
   }
 });
 
+// ==========================================
+// ENDPOINT: HUBSPOT TICKETS & DEALS
+// ==========================================
+
 // --- NEGOCIOS (DEALS) ---
 app.post('/api/deals', verifySession, requireAdminTenantScope, async (req, res) => {
   const { dealname, amount, pipeline, dealstage, contactId } = req.body || {};
@@ -1272,6 +1286,10 @@ app.post('/api/tickets', verifySession, requireAdminTenantScope, async (req, res
     return res.status(500).json({ success: false, message: 'Error creando ticket en HubSpot.' });
   }
 });
+
+// ==========================================
+// ENDPOINT: CURSOS
+// ==========================================
 
 // --- CURSOS: Cursos inscritos ---
 app.get('/api/my-courses', verifySession, async (req, res) => {
@@ -1374,6 +1392,9 @@ app.get('/api/my-courses', verifySession, async (req, res) => {
     });
   }
 });
+// ==========================================
+// ENDPOINT: WEBHOOKS
+// ==========================================
 
 // --- WEBHOOKS: Recibir actualizaciones desde HubSpot ---
 app.post('/api/webhooks/hubspot', (req, res) => {
@@ -1529,6 +1550,167 @@ const createAtribucionRouter = tryRequire('./src/routes/atribucion.routes');
 if (typeof createAtribucionRouter === 'function') {
   app.use('/', createAtribucionRouter(pool, { jwtSecret: JWT_SECRET }));
 }
+
+// ==========================================
+// ENDPOINT: ADD CONTACTO MANUAL DESDE ADMINISTRACION
+// ==========================================
+
+async function upsertContactoHubSpotDesdePersona(persona) {
+  const cleanEmail = String(persona.email || '').trim().toLowerCase();
+  if (!cleanEmail) return { synced: false, reason: 'missing_email' };
+
+  const searchRes = await hubspotClient.apiRequest({
+    method: 'POST',
+    path: '/crm/objects/2026-03/contacts/search',
+    body: {
+      filterGroups: [
+        {
+          filters: [{ propertyName: 'email', operator: 'EQ', value: cleanEmail }],
+        },
+      ],
+      properties: ['email', 'password_hash'],
+      limit: 1,
+    },
+  });
+
+  const searchJson = await searchRes.json();
+  const existing = searchJson.results?.[0];
+
+  const properties = {
+    email: cleanEmail,
+    ...(persona.firstname && { firstname: persona.firstname.trim() }),
+    ...(persona.lastname && { lastname: persona.lastname.trim() }),
+    ...(persona.phone && { phone: persona.phone.trim() }),
+    ...(persona.jobtitle && { jobtitle: persona.jobtitle.trim() }),
+    ...(persona.company && { company: persona.company.trim() }),
+    ...(persona.user_role && { user_role: persona.user_role.trim() }),
+  };
+
+  if (existing) {
+    await hubspotClient.apiRequest({
+      method: 'PATCH',
+      path: `/crm/objects/2026-03/contacts/${encodeURIComponent(existing.id)}`,
+      body: { properties },
+    });
+    return { synced: true, hubspotContactId: String(existing.id), mode: 'updated' };
+  }
+
+  const createRes = await hubspotClient.apiRequest({
+    method: 'POST',
+    path: '/crm/objects/2026-03/contacts',
+    body: { properties, associations: [] },
+  });
+  const createdJson = await createRes.json();
+  return { synced: true, hubspotContactId: String(createdJson.id), mode: 'created' };
+}
+
+function requireAdminUsuariosModule(req, res, next) {
+  const u = req.user || {};
+  const rol = String(u.user_role || u.rol || '').toLowerCase();
+  const canMod = Boolean(u.modules?.admin_usuarios?.can_access);
+  const esGlobalAdmin = u.es_alcance_global === true && u.is_staff === true;
+
+  if (!esGlobalAdmin && !canMod && !['superadmin', 'admin'].includes(rol)) {
+    return res.status(403).json({ ok: false, error: 'Sin permiso en admin_usuarios.' });
+  }
+  return next();
+}
+
+app.post(
+  '/api/admin/personas',
+  verifySession,
+  requireAdminTenantScope,
+  requireAdminUsuariosModule,
+  async (req, res) => {
+    const {
+      email,
+      firstname,
+      lastname,
+      phone,
+      jobtitle,
+      company,
+      user_role = 'Cliente',
+      franquicia_id,
+    } = req.body || {};
+
+    if (!email || !String(email).trim()) {
+      return res.status(400).json({ ok: false, error: 'El correo es obligatorio.' });
+    }
+
+    const cleanEmail = String(email).trim().toLowerCase();
+    const targetFranquiciaId = req.tenantScope?.global
+      ? (franquicia_id || null)
+      : req.tenantScope?.franquicia_id;
+
+    try {
+      const persona = await withTenantTransaction(
+        pool,
+        {
+          isMatrixAdmin: Boolean(req.tenantScope?.global),
+          franquiciaId: targetFranquiciaId,
+          failClosed: true,
+        },
+        async (client) => {
+          const { rows } = await client.query(
+            `INSERT INTO public.personas
+               (email, nombres, apellidos, telefono, puesto, empresa, franquicia_id, estatus)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'activo')
+             RETURNING *`,
+            [
+              cleanEmail,
+              firstname || '',
+              lastname || '',
+              phone || null,
+              jobtitle || null,
+              company || null,
+              targetFranquiciaId,
+            ]
+          );
+          return rows[0];
+        }
+      );
+
+      let hsResult = { synced: false, hubspotContactId: null };
+      try {
+        hsResult = await upsertContactoHubSpotDesdePersona({
+          email: cleanEmail,
+          firstname,
+          lastname,
+          phone,
+          jobtitle,
+          company,
+          user_role,
+        });
+
+        if (hsResult.hubspotContactId) {
+          await pool.query(
+            `UPDATE public.personas
+             SET hubspot_contact_id = $1, updated_at = NOW()
+             WHERE persona_id = $2`,
+            [hsResult.hubspotContactId, persona.persona_id]
+          );
+          persona.hubspot_contact_id = hsResult.hubspotContactId;
+        }
+      } catch (hsErr) {
+        console.warn('Persona guardada en BD pero falló sync HubSpot:', hsErr.message);
+      }
+
+      return res.status(201).json({
+        ok: true,
+        persona,
+        hubspot: hsResult,
+      });
+    } catch (err) {
+      if (err.code === '23505') {
+        return res.status(409).json({ ok: false, error: 'Ya existe una persona con ese correo.' });
+      }
+      console.error('Error en POST /api/admin/personas:', err);
+      return res.status(500).json({ ok: false, error: 'No se pudo registrar la persona.' });
+    }
+  }
+);
+
+
 
 // =======================================================
 // RUTAS DE GESTIÓN ESCOLAR (POSTGRESQL + X-API-KEY + GUARD)
