@@ -17,7 +17,7 @@ const {
   withTenantTransaction,
   assertValidUuid,
 } = require('./src/middleware/tenantContext');
-
+import githubUploadsRouter from './routes/githubUploads.routes.js';
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -93,6 +93,7 @@ app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
 app.use(express.json({ limit: '5mb' }));
+app.use('/', githubUploadsRouter);
 
 const publicAdmissionLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
