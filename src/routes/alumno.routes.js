@@ -1,30 +1,76 @@
 // src/routes/alumno.routes.js
+const crypto = require('crypto');
 const express = require('express');
 const verifySession = require('../../verifySession');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 module.exports = function createAlumnoRouter(pool) {
   const router = express.Router();
 
-  // Permite probar en Postman con headers mientras conectas el token real
-  const authOrTest = (req, res, next) => {
-    if (req.header('x-test-persona-id') || req.header('x-test-email')) {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const testAuthEnabled =
+    !isProduction &&
+    process.env.ALLOW_TEST_AUTH_HEADERS === 'true' &&
+    Boolean(process.env.TEST_AUTH_SECRET);
+
+  const authMiddleware = (req, res, next) => {
+    const rawTestPersonaId = req.header('x-test-persona-id');
+    const rawTestEmail = req.header('x-test-email');
+    const hasTestHeaders = Boolean(rawTestPersonaId || rawTestEmail);
+
+    if (hasTestHeaders) {
+      if (!testAuthEnabled) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Autenticación de prueba deshabilitada',
+        });
+      }
+
+      const providedSecret = req.header('x-test-secret') || '';
+      if (!timingSafeEqualStr(providedSecret, process.env.TEST_AUTH_SECRET)) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Credencial de prueba inválida',
+        });
+      }
+
+      const cleanId = rawTestPersonaId ? String(rawTestPersonaId).trim() : null;
+      const cleanEmail = rawTestEmail ? String(rawTestEmail).trim().toLowerCase() : null;
+
       req.user = {
-        persona_id: req.header('x-test-persona-id') || null,
-        email: req.header('x-test-email') || null,
+        persona_id: cleanId && UUID_RE.test(cleanId) ? cleanId : null,
+        email: cleanEmail || null,
+        _isTestAuth: true,
       };
       return next();
     }
+
     return verifySession(req, res, next);
   };
 
-  router.get('/sesion', authOrTest, async (req, res, next) => {
-    //const personaId = req.user?.persona_id || null;
+  router.get('/sesion', authMiddleware, async (req, res, next) => {
+    res.set({
+      'Cache-Control': 'private, no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache',
+      Expires: '0',
+    });
+
+    if (req.user?._isTestAuth) {
+      console.warn('[AUDIT] /api/alumno/sesion en modo prueba', { ip: req.ip });
+    }
+
     const email = req.user?.email ? String(req.user.email).trim().toLowerCase() : null;
-    
-    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     const rawPersonaId = req.user?.persona_id ? String(req.user.persona_id).trim() : null;
     const personaId = rawPersonaId && UUID_RE.test(rawPersonaId) ? rawPersonaId : null;
-
 
     if (!personaId && !email) {
       return res.status(401).json({ ok: false, error: 'Sesión no válida' });
@@ -32,7 +78,7 @@ module.exports = function createAlumnoRouter(pool) {
 
     const client = await pool.connect();
     try {
-      // 1. Persona + alumno + franquicia (busca por persona_id o email_personal)
+      // 1. Persona + alumno + franquicia (prioriza persona_id del token/sesión)
       const perfilRes = await client.query(
         `SELECT
            p.persona_id, p.nombre, p.apellido_paterno, p.apellido_materno,
@@ -47,8 +93,7 @@ module.exports = function createAlumnoRouter(pool) {
          LEFT JOIN public.alumnos a ON a.persona_id = p.persona_id
          LEFT JOIN public.franquicias f ON f.id = COALESCE(a.franquicia_id, p.franquicia_id)
          WHERE ($1::uuid IS NOT NULL AND p.persona_id = $1::uuid)
-            OR ($2::text IS NOT NULL AND LOWER(TRIM(p.email_personal)) = $2)
-         ORDER BY CASE WHEN $1::uuid IS NOT NULL AND p.persona_id = $1::uuid THEN 0 ELSE 1 END
+            OR ($1::uuid IS NULL AND $2::text IS NOT NULL AND LOWER(TRIM(p.email_personal)) = $2)
          LIMIT 1`,
         [personaId, email]
       );
